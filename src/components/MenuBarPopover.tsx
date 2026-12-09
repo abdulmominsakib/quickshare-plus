@@ -22,6 +22,7 @@ import {
   Star,
   Trash2,
   Usb,
+  Power,
   X,
 } from "lucide-react";
 import {
@@ -32,7 +33,7 @@ import {
   formatSpeed,
   stripPort,
 } from "../lib/format";
-import { api, readClipboardText, writeClipboardText } from "../lib/tauri";
+import { api, listenPopoverShown, readClipboardText, writeClipboardText } from "../lib/tauri";
 import type {
   AppearanceMode,
   AppSettings,
@@ -176,29 +177,43 @@ export function MenuBarPopover({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [nameDraft]);
 
-  // Spring-like fade/scale-in whenever the popover is shown again.
+  // Entrance: the backend fades the whole window in natively; the content just
+  // drops a few pixels from the tray. Fires once per show (not on every refocus).
   useEffect(() => {
-    const play = () => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    listenPopoverShown(() => {
       const el = rootRef.current;
       if (!el || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+      el.getAnimations().forEach((a) => a.cancel());
       el.animate(
-        [
-          { opacity: 0, transform: "scale(0.965) translateY(-6px)" },
-          { opacity: 1, transform: "none" },
-        ],
-        { duration: 320, easing: "cubic-bezier(0.32, 0.72, 0, 1)" }
+        [{ transform: "translateY(-5px) scale(0.985)" }, { transform: "none" }],
+        { duration: 200, easing: "cubic-bezier(0.2, 0.9, 0.3, 1)" }
       );
-    };
-    const onVis = () => {
-      if (document.visibilityState === "visible") play();
-    };
-    window.addEventListener("focus", play);
-    document.addEventListener("visibilitychange", onVis);
+    }).then((u) => {
+      if (cancelled) u();
+      else unlisten = u;
+    });
     return () => {
-      window.removeEventListener("focus", play);
-      document.removeEventListener("visibilitychange", onVis);
+      cancelled = true;
+      unlisten?.();
     };
   }, []);
+
+  const [launchAtLogin, setLaunchAtLogin] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (!showSettings || launchAtLogin !== null) return;
+    api.getLaunchAtLogin().then(setLaunchAtLogin).catch(() => setLaunchAtLogin(false));
+  }, [showSettings, launchAtLogin]);
+  const toggleLaunchAtLogin = async (next: boolean) => {
+    setLaunchAtLogin(next);
+    try {
+      setLaunchAtLogin(await api.setLaunchAtLogin(next));
+    } catch (err) {
+      setLaunchAtLogin(!next);
+      onNotify(String(err), true);
+    }
+  };
 
   // Completion checkmark: draw on, then fade out.
   useEffect(() => {
@@ -351,6 +366,16 @@ export function MenuBarPopover({
         )}
 
         <div className="flex items-center gap-0.5 shrink-0">
+          {showSettings && (
+            <button
+              onClick={() => api.quitApp()}
+              className="flex items-center gap-1 h-6 px-2 mr-1 text-[12px] font-medium text-[var(--red)] rounded-md hover:bg-[var(--red)]/12"
+              title="Quit QuickShare+"
+            >
+              <Power className="w-3.5 h-3.5" strokeWidth={2} />
+              Quit
+            </button>
+          )}
           {!showSettings && (
             <button onClick={onOpenSendQr} className="cu-icon-btn" title="Show Quick Share QR">
               <QrCode className="w-4 h-4" strokeWidth={1.75} />
@@ -516,6 +541,11 @@ export function MenuBarPopover({
                   </div>
 
                   <div className="cu-group cu-list overflow-hidden">
+                    <SettingToggle
+                      label="Start at Login"
+                      checked={launchAtLogin ?? false}
+                      onChange={toggleLaunchAtLogin}
+                    />
                     <SettingToggle
                       label="Auto-accept Trusted"
                       checked={settings.autoAcceptTrusted}

@@ -117,6 +117,14 @@ impl MdnsService {
                             continue;
                         }
 
+                        // Endpoint ids are random per launch, so a stale record from an
+                        // earlier run (or a second copy of the app) slips past the id check.
+                        // Nothing that resolves only to this machine is a real peer.
+                        if addresses.iter().all(|a| is_local_ip(&a.ip())) {
+                            debug!("Ignoring mDNS record pointing at this machine: {fullname}");
+                            continue;
+                        }
+
                         let device = RemoteDeviceInfo {
                             id: ep_id.clone(),
                             name: device_name,
@@ -232,8 +240,13 @@ impl MdnsService {
             .ok()
             .and_then(|mut g| g.take());
         if let Some(fullname) = prev {
-            if let Err(e) = self.daemon.unregister(&fullname) {
-                warn!("Failed to unregister mDNS service {fullname}: {e}");
+            match self.daemon.unregister(&fullname) {
+                // Wait for the goodbye packet so peers (and our own cache) drop the record
+                // even when the process exits right after this.
+                Ok(rx) => {
+                    let _ = rx.recv_timeout(Duration::from_millis(500));
+                }
+                Err(e) => warn!("Failed to unregister mDNS service {fullname}: {e}"),
             }
         }
     }
@@ -272,6 +285,13 @@ impl MdnsService {
         self.stop_advertising();
         let _ = self.daemon.shutdown();
     }
+}
+
+fn is_local_ip(ip: &IpAddr) -> bool {
+    ip.is_loopback()
+        || local_ip_address::list_afinet_netifas()
+            .map(|ifs| ifs.iter().any(|(_, local)| local == ip))
+            .unwrap_or(false)
 }
 
 /// Only advertise addresses a LAN peer can actually reach: no loopback, link-local,

@@ -12,7 +12,7 @@ use std::sync::atomic::Ordering;
 use qsp_core::{ManagerConfig, QuickShareManager, VisibilityMode};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, WindowEvent};
+use tauri::{Manager, RunEvent, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 use crate::state::{AppSettings, AppState, AutoCopyMode, RwLockExt};
@@ -47,6 +47,10 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
         .setup(|app| {
             let data_dir = app
                 .path()
@@ -175,10 +179,7 @@ pub fn run() {
                             st.recompute_tray();
                         }
                     }
-                    "quit" => {
-                        app.state::<AppState>().manager.shutdown();
-                        app.exit(0);
-                    }
+                    "quit" => app.exit(0),
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -261,8 +262,20 @@ pub fn run() {
             commands::pick_files,
             commands::pick_folders,
             commands::pick_download_dir,
+            commands::get_launch_at_login,
+            commands::set_launch_at_login,
+            commands::quit_app,
         ])
-        .run(tauri::generate_context!());
+        .build(tauri::generate_context!())
+        .map(|app| {
+            app.run(|app, event| {
+                // Cmd-Q, logout etc. bypass the tray "quit" item; still send the mDNS
+                // goodbye so we don't linger as a ghost device for other peers.
+                if let RunEvent::Exit = event {
+                    app.state::<AppState>().manager.shutdown();
+                }
+            })
+        });
 
     if let Err(e) = result {
         tracing::error!("QuickShare+ exited with an error: {e}");

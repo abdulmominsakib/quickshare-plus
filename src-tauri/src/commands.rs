@@ -800,3 +800,24 @@ mod tests {
         assert_eq!(detect_text_kind("hello world"), TextKind::Plain);
     }
 }
+
+#[tauri::command]
+pub fn get_launch_at_login(app: AppHandle) -> Result<bool, String> {
+    use tauri_plugin_autostart::ManagerExt;
+    app.autolaunch().is_enabled().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_launch_at_login(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    use tauri_plugin_autostart::ManagerExt;
+    let al = app.autolaunch();
+    let res = if enabled { al.enable() } else { al.disable() };
+    res.map_err(|e| format!("Couldn't change Start at Login: {e}"))?;
+    al.is_enabled().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn quit_app(app: AppHandle) {
+    // RunEvent::Exit also shuts the manager down (mDNS goodbye etc.).
+    app.exit(0);
+}

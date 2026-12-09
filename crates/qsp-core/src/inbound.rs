@@ -292,6 +292,9 @@ pub async fn run_inbound_session(
     .await;
 
     keepalive_task.abort();
+    let _ = keepalive_task.await;
+    // Send FIN right away so the peer sees the connection end, rather than relying on drop.
+    let _ = writer.lock().await.shutdown().await;
     consent_registry.lock().await.remove(&transfer_id);
 
     if let Err(ref e) = result {
@@ -898,30 +901,6 @@ where
         .await
         .map_err(|e| QspError::Protocol(format!("Disk writer panicked: {e}")))??;
 
-    // Wait briefly for peer safe-disconnect or send disconnection cleanly
-    let _ = timeout(Duration::from_secs(2), async {
-        while let Ok(raw) = read_frame(reader).await {
-            if let Ok(plain) = rx_channel.decrypt_frame(&raw) {
-                if let Ok(off) = OfflineFrame::decode(plain.as_slice()) {
-                    if let Some(v1) = off.v1 {
-                        if v1.r#type == Some(OfflineFrameType::Disconnection as i32) {
-                            if v1
-                                .disconnection
-                                .as_ref()
-                                .and_then(|d| d.request_safe_to_disconnect)
-                                == Some(true)
-                            {
-                                let _ = send_encrypted(build_ack_safe_disconnect()).await;
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    })
-    .await;
-
     let elapsed_ms = start_time.elapsed().as_millis() as u64;
     let avg_bps = if elapsed_ms > 0 {
         (total_received as u128 * 1000 / elapsed_ms as u128) as u64
@@ -957,6 +936,27 @@ where
             peer_fingerprint: peer_fingerprint.clone(),
         },
     });
+
+    // The sender stays on "Sending…" until the receiver ends the connection, so
+    // ask for a safe disconnect ourselves (as Quick Share receivers do) instead of
+    // waiting for the phone to hang up first. Wait briefly for its ack, then close.
+    let _ = send_encrypted(build_disconnection_request()).await;
+    let _ = timeout(Duration::from_secs(1), async {
+        while let Ok(raw) = read_frame(reader).await {
+            let Ok(plain) = rx_channel.decrypt_frame(&raw) else { break };
+            let Ok(off) = OfflineFrame::decode(plain.as_slice()) else { continue };
+            let Some(v1) = off.v1 else { continue };
+            if v1.r#type != Some(OfflineFrameType::Disconnection as i32) {
+                continue;
+            }
+            let d = v1.disconnection.unwrap_or_default();
+            if d.request_safe_to_disconnect == Some(true) {
+                let _ = send_encrypted(build_ack_safe_disconnect()).await;
+            }
+            break;
+        }
+    })
+    .await;
 
     Ok(())
 }
@@ -1182,7 +1182,11 @@ where
     F: Fn(OfflineFrame) -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
-    let disc = OfflineFrame {
+    send_encrypted(build_disconnection_request()).await
+}
+
+pub fn build_disconnection_request() -> OfflineFrame {
+    OfflineFrame {
         version: Some(OfflineVersion::V1 as i32),
         v1: Some(V1Frame {
             r#type: Some(OfflineFrameType::Disconnection as i32),
@@ -1192,8 +1196,7 @@ where
             }),
             ..Default::default()
         }),
-    };
-    send_encrypted(disc).await
+    }
 }
 
 pub fn build_keepalive_frame(ack: bool) -> OfflineFrame {

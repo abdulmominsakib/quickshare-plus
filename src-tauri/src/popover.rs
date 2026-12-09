@@ -3,7 +3,7 @@
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tauri::{AppHandle, Manager, Monitor, PhysicalPosition, Position};
+use tauri::{AppHandle, Emitter, Manager, Monitor, PhysicalPosition, Position};
 
 use crate::state::{AppState, MutexExt, TrayRect};
 
@@ -106,16 +106,60 @@ pub fn position_popover(app: &AppHandle, pop: &tauri::WebviewWindow) {
     )));
 }
 
+/// Popover fade-in length. Short, like a native menu-bar popover.
+#[cfg(target_os = "macos")]
+const FADE_IN_SECS: f64 = 0.14;
+
+/// Tell the webview to play its (transform-only) entrance and, on macOS, put the
+/// window at alpha 0 so the native blur, shadow and content all fade in together
+/// instead of the material popping in first and the content animating inside it.
+fn prepare_reveal(app: &AppHandle, pop: &tauri::WebviewWindow) {
+    let _ = app.emit_to("popover", "qsp:popover-shown", ());
+    #[cfg(target_os = "macos")]
+    if let Some(win) = ns_window(pop) {
+        win.setAlphaValue(0.0);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = pop;
+}
+
+fn finish_reveal(pop: &tauri::WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    if let Some(win) = ns_window(pop) {
+        use objc2_app_kit::{NSAnimatablePropertyContainer, NSAnimationContext};
+        NSAnimationContext::beginGrouping();
+        NSAnimationContext::currentContext().setDuration(FADE_IN_SECS);
+        win.animator().setAlphaValue(1.0);
+        NSAnimationContext::endGrouping();
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = pop;
+}
+
+#[cfg(target_os = "macos")]
+fn ns_window(pop: &tauri::WebviewWindow) -> Option<&objc2_app_kit::NSWindow> {
+    let ptr = pop.ns_window().ok()?;
+    // SAFETY: Tauri returns the live NSWindow backing this webview window; it outlives
+    // this call, and every caller runs on the main thread.
+    unsafe { (ptr as *const objc2_app_kit::NSWindow).as_ref() }
+}
+
 /// Position, show and focus the popover.
 pub fn show_popover(app: &AppHandle) {
-    let Some(pop) = app.get_webview_window("popover") else {
-        return;
-    };
-    position_popover(app, &pop);
-    #[cfg(target_os = "macos")]
-    let _ = app.show();
-    let _ = pop.show();
-    let _ = pop.set_focus();
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let app = &handle;
+        let Some(pop) = app.get_webview_window("popover") else {
+            return;
+        };
+        position_popover(app, &pop);
+        prepare_reveal(app, &pop);
+        #[cfg(target_os = "macos")]
+        let _ = app.show();
+        let _ = pop.show();
+        let _ = pop.set_focus();
+        finish_reveal(&pop);
+    });
 }
 
 /// Position and show the popover WITHOUT activating the app or taking keyboard focus.
@@ -123,16 +167,22 @@ pub fn show_popover(app: &AppHandle) {
 /// The window is briefly made non-focusable so `show()` orders it front without making it
 /// key, then made focusable again so a click on it works normally.
 pub fn show_popover_passive(app: &AppHandle) {
-    let Some(pop) = app.get_webview_window("popover") else {
-        return;
-    };
-    position_popover(app, &pop);
-    if pop.is_visible().unwrap_or(false) {
-        return;
-    }
-    let _ = pop.set_focusable(false);
-    let _ = pop.show();
-    let _ = pop.set_focusable(true);
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let app = &handle;
+        let Some(pop) = app.get_webview_window("popover") else {
+            return;
+        };
+        position_popover(app, &pop);
+        if pop.is_visible().unwrap_or(false) {
+            return;
+        }
+        prepare_reveal(app, &pop);
+        let _ = pop.set_focusable(false);
+        let _ = pop.show();
+        let _ = pop.set_focusable(true);
+        finish_reveal(&pop);
+    });
 }
 
 /// Tray click: toggle, without the blur-then-reopen race.

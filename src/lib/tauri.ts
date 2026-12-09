@@ -127,7 +127,17 @@ export async function listenAttention(
   );
 }
 
+/** Fired by the backend right before the popover window is revealed. */
+export async function listenPopoverShown(cb: () => void): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen("qsp:popover-shown", () => cb());
+}
+
 export const api = {
+  getLaunchAtLogin: () => invoke<boolean>("get_launch_at_login"),
+  setLaunchAtLogin: (enabled: boolean) => invoke<boolean>("set_launch_at_login", { enabled }),
+  quitApp: () => invoke<void>("quit_app"),
   getAppState: () => invoke<AppStateSnapshot>("get_app_state"),
   setTrayActivity: (activity: TrayActivityState) =>
     invoke<void>("set_tray_activity", { activity }),
@@ -250,6 +260,10 @@ const mockHistory: HistoryEntry[] = [
 
 function mockInvoke<T>(cmd: string, args?: Record<string, unknown>): T {
   switch (cmd) {
+    case "get_launch_at_login":
+      return false as T;
+    case "set_launch_at_login":
+      return Boolean(args?.enabled) as T;
     case "get_app_state":
       return {
         settings: mockSettings,
