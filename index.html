@@ -4,6 +4,13 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>QuickShare+</title>
+    <script>
+      try {
+        var a = localStorage.getItem("qsp:appearance");
+        var d = a === "dark" || ((a === "system" || !a) && matchMedia("(prefers-color-scheme: dark)").matches);
+        document.documentElement.dataset.theme = d ? "dark" : "light";
+      } catch (e) {}
+    </script>
   </head>
   <body class="antialiased select-none overflow-hidden">
     <div id="root"></div>

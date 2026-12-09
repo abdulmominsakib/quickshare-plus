@@ -111,6 +111,7 @@ export interface AppSettings {
   autoAcceptTrusted: boolean;
   autoAcceptQr: boolean;
   notificationsEnabled: boolean;
+  soundEnabled: boolean;
   appearance: AppearanceMode;
   favoriteDeviceIds: string[];
   autoCopyClipboard: AutoCopyMode;

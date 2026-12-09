@@ -16,7 +16,9 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
-use crate::state::{AppSettings, AppState, AppStateSnapshot, HistoryEntry, TrayActivityState};
+use crate::state::{
+    AppSettings, AppState, AppStateSnapshot, HistoryEntry, MutexExt, RwLockExt, TrayActivityState,
+};
 
 pub const CLIPBOARD_SHORTCUT_STR: &str = "CommandOrControl+Alt+C";
 
@@ -88,7 +90,7 @@ pub async fn trigger_quick_send_clipboard(
     let raw_text = app.clipboard().read_text().unwrap_or_default();
     if raw_text.trim().is_empty() {
         if from_shortcut {
-            let notifications_enabled = state.settings.read().unwrap().notifications_enabled;
+            let notifications_enabled = state.settings.read_safe().notifications_enabled;
             if notifications_enabled {
                 let _ = app
                     .notification()
@@ -116,7 +118,7 @@ pub async fn trigger_quick_send_clipboard(
 
     let peers = state.manager.discovered_devices();
     let (last_target, favorites, notifications_enabled) = {
-        let s = state.settings.read().unwrap();
+        let s = state.settings.read_safe();
         (
             s.last_text_target_id.clone(),
             s.favorite_device_ids.clone(),
@@ -154,11 +156,7 @@ pub async fn trigger_quick_send_clipboard(
                     reason: reason.into(),
                 },
             );
-            if let Some(pop) = app.get_webview_window("popover") {
-                crate::position_popover_near_rect(&pop, None, None);
-                let _ = pop.show();
-                let _ = pop.set_focus();
-            }
+            crate::popover::show_popover(&app);
             if no_devices && notifications_enabled {
                 let _ = app
                     .notification()
@@ -202,8 +200,9 @@ pub async fn trigger_quick_send_clipboard(
         .await
     {
         Ok(tid) => {
+            state.quick_clip_ids.lock_safe().insert(tid.clone());
             let updated_settings = {
-                let mut s = state.settings.write().unwrap();
+                let mut s = state.settings.write_safe();
                 s.last_text_target_id = Some(target.id.clone());
                 s.clone()
             };
@@ -225,7 +224,7 @@ pub async fn trigger_quick_send_clipboard(
             })
         }
         Err(e) => {
-            let paused = state.settings.read().unwrap().visibility == VisibilityMode::Paused;
+            let paused = state.settings.read_safe().visibility == VisibilityMode::Paused;
             state.set_tray_state(if paused {
                 TrayActivityState::Paused
             } else {
@@ -270,6 +269,11 @@ pub fn get_app_state(state: State<'_, AppState>) -> AppStateSnapshot {
 }
 
 #[tauri::command]
+pub fn preview_sound(app: AppHandle, name: String) -> Result<(), String> {
+    crate::sounds::preview(&app, &name)
+}
+
+#[tauri::command]
 pub fn set_tray_activity(state: State<'_, AppState>, activity: TrayActivityState) {
     state.set_tray_state(activity);
 }
@@ -298,7 +302,7 @@ pub fn update_settings(
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
-    let old = state.settings.read().unwrap().clone();
+    let old = state.settings.read_safe().clone();
     if settings.device_name != old.device_name {
         state
             .manager
@@ -325,9 +329,10 @@ pub fn update_settings(
     if settings.clipboard_shortcut_enabled != old.clipboard_shortcut_enabled {
         sync_clipboard_shortcut(&app, settings.clipboard_shortcut_enabled);
     }
-    *state.settings.write().unwrap() = settings.clone();
+    *state.settings.write_safe() = settings.clone();
     state.save_settings();
     state.sync_trust_to_manager();
+    state.recompute_tray();
     let _ = app.emit("qsp:settings-updated", &settings);
     Ok(settings)
 }
@@ -338,8 +343,9 @@ pub fn set_visibility(state: State<'_, AppState>, visibility: VisibilityMode) ->
         .manager
         .set_visibility(visibility)
         .map_err(|e| e.to_string())?;
-    state.settings.write().unwrap().visibility = visibility;
+    state.settings.write_safe().visibility = visibility;
     state.save_settings();
+    state.recompute_tray();
     state.set_tray_state(if visibility == VisibilityMode::Paused {
         TrayActivityState::Paused
     } else {
@@ -355,20 +361,13 @@ pub fn list_discovered_devices(state: State<'_, AppState>) -> Vec<RemoteDeviceIn
 
 #[tauri::command]
 pub fn refresh_discovery(state: State<'_, AppState>) -> Result<Vec<RemoteDeviceInfo>, String> {
-    state.set_tray_state(TrayActivityState::Discovering {
-        label: "Scanning…".into(),
-    });
+    // Instant call: no tray "Scanning" state (it could never be seen and used to clobber
+    // an in-flight transfer's tray state).
     let res = state
         .manager
         .refresh_advertising()
         .map_err(|e| e.to_string());
     let devices = state.manager.discovered_devices();
-    let paused = state.settings.read().unwrap().visibility == VisibilityMode::Paused;
-    state.set_tray_state(if paused {
-        TrayActivityState::Paused
-    } else {
-        TrayActivityState::Idle
-    });
     res?;
     Ok(devices)
 }
@@ -404,7 +403,7 @@ pub async fn start_send_files(
         .await
         .map_err(|e| e.user_message());
     if res.is_err() {
-        let paused = state.settings.read().unwrap().visibility == VisibilityMode::Paused;
+        let paused = state.settings.read_safe().visibility == VisibilityMode::Paused;
         state.set_tray_state(if paused {
             TrayActivityState::Paused
         } else {
@@ -432,14 +431,14 @@ pub async fn start_send_text(
         .map_err(|e| e.user_message());
     if res.is_ok() {
         let updated_settings = {
-            let mut s = state.settings.write().unwrap();
+            let mut s = state.settings.write_safe();
             s.last_text_target_id = Some(device_id);
             s.clone()
         };
         state.save_settings();
         let _ = app.emit("qsp:settings-updated", &updated_settings);
     } else {
-        let paused = state.settings.read().unwrap().visibility == VisibilityMode::Paused;
+        let paused = state.settings.read_safe().visibility == VisibilityMode::Paused;
         state.set_tray_state(if paused {
             TrayActivityState::Paused
         } else {
@@ -464,7 +463,7 @@ pub async fn cancel_transfer(state: State<'_, AppState>, transfer_id: String) ->
         .cancel_outbound(&transfer_id)
         .await
         .map_err(|e| e.user_message());
-    let paused = state.settings.read().unwrap().visibility == VisibilityMode::Paused;
+    let paused = state.settings.read_safe().visibility == VisibilityMode::Paused;
     state.set_tray_state(if paused {
         TrayActivityState::Paused
     } else {
@@ -484,22 +483,25 @@ pub async fn respond_incoming_transfer(
         if let Some(peer) = trust_peer {
             add_trusted_inner(&state, peer);
         }
-        state.set_tray_state(TrayActivityState::Discovering {
-            label: "Starting…".into(),
-        });
-    } else {
-        let paused = state.settings.read().unwrap().visibility == VisibilityMode::Paused;
-        state.set_tray_state(if paused {
-            TrayActivityState::Paused
-        } else {
-            TrayActivityState::Idle
-        });
     }
-    state
+    let res = state
         .manager
         .respond_consent(&transfer_id, accepted)
         .await
-        .map_err(|e| e.user_message())
+        .map_err(|e| e.user_message());
+    // The request is resolved either way (accepted, declined, or no longer active).
+    // Tray state is derived: pending clears here; progress events take over on success.
+    state.update_activity(|a| {
+        // Only show "Starting…" if no accept/progress/complete event has already been seen
+        // for this transfer (otherwise the label could stay stuck after a fast transfer).
+        let still_pending = a.pending.remove(&transfer_id);
+        if res.is_ok() && accepted && still_pending {
+            a.busy = Some(TrayActivityState::Discovering {
+                label: "Starting…".into(),
+            });
+        }
+    });
+    res
 }
 
 #[tauri::command]
@@ -530,7 +532,7 @@ pub fn clear_receive_qr(state: State<'_, AppState>) -> Result<(), String> {
 
 fn add_trusted_inner(state: &AppState, args: TrustDeviceArgs) {
     {
-        let mut list = state.trusted_devices.write().unwrap();
+        let mut list = state.trusted_devices.write_safe();
         if !list.iter().any(|d| d.fingerprint == args.fingerprint) {
             list.push(TrustedDevice {
                 fingerprint: args.fingerprint,
@@ -546,34 +548,34 @@ fn add_trusted_inner(state: &AppState, args: TrustDeviceArgs) {
 
 #[tauri::command]
 pub fn list_trusted_devices(state: State<'_, AppState>) -> Vec<TrustedDevice> {
-    state.trusted_devices.read().unwrap().clone()
+    state.trusted_devices.read_safe().clone()
 }
 
 #[tauri::command]
 pub fn trust_device(state: State<'_, AppState>, args: TrustDeviceArgs) -> Vec<TrustedDevice> {
     add_trusted_inner(&state, args);
-    state.trusted_devices.read().unwrap().clone()
+    state.trusted_devices.read_safe().clone()
 }
 
 #[tauri::command]
 pub fn remove_trusted_device(state: State<'_, AppState>, fingerprint: String) -> Vec<TrustedDevice> {
     {
-        let mut list = state.trusted_devices.write().unwrap();
+        let mut list = state.trusted_devices.write_safe();
         list.retain(|d| d.fingerprint != fingerprint);
     }
     state.save_trusted();
     state.sync_trust_to_manager();
-    state.trusted_devices.read().unwrap().clone()
+    state.trusted_devices.read_safe().clone()
 }
 
 #[tauri::command]
 pub fn get_history(state: State<'_, AppState>) -> Vec<HistoryEntry> {
-    state.history.read().unwrap().clone()
+    state.history.read_safe().clone()
 }
 
 #[tauri::command]
 pub fn clear_history(state: State<'_, AppState>) {
-    state.history.write().unwrap().clear();
+    state.history.write_safe().clear();
     state.save_history();
 }
 
@@ -609,7 +611,7 @@ pub async fn usb_scan_devices(state: State<'_, AppState>) -> Result<UsbScanResul
         label: "USB Scan".into(),
     });
     let res = usb::scan_usb_devices().await;
-    let paused = state.settings.read().unwrap().visibility == VisibilityMode::Paused;
+    let paused = state.settings.read_safe().visibility == VisibilityMode::Paused;
     state.set_tray_state(if paused {
         TrayActivityState::Paused
     } else {
@@ -635,12 +637,12 @@ pub async fn usb_pull_files(
     state.set_tray_state(TrayActivityState::UsbBusy {
         label: "USB Pull…".into(),
     });
-    let dl_dir = state.settings.read().unwrap().download_dir.clone();
+    let dl_dir = state.settings.read_safe().download_dir.clone();
     let res = usb::usb_pull_files(&serial, remote_paths.clone(), &dl_dir)
         .await
         .map_err(|e| e.user_message());
 
-    let paused = state.settings.read().unwrap().visibility == VisibilityMode::Paused;
+    let paused = state.settings.read_safe().visibility == VisibilityMode::Paused;
     state.set_tray_state(if paused {
         TrayActivityState::Paused
     } else {
@@ -687,7 +689,7 @@ pub async fn usb_push_files(
         .await
         .map_err(|e| e.user_message());
 
-    let paused = state.settings.read().unwrap().visibility == VisibilityMode::Paused;
+    let paused = state.settings.read_safe().visibility == VisibilityMode::Paused;
     state.set_tray_state(if paused {
         TrayActivityState::Paused
     } else {

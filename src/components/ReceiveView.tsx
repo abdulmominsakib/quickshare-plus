@@ -6,6 +6,7 @@ import type {
   TransferRequest,
   VisibilityMode,
 } from "../types";
+import { AttentionCard } from "./CupertinoControls";
 import { DeviceTypeIcon, TwoArrowLogo } from "./Logo";
 
 interface ReceiveViewProps {
@@ -17,6 +18,7 @@ interface ReceiveViewProps {
   incomingRequests: TransferRequest[];
   activeInboundProgress: Record<string, TransferProgress>;
   onRespondConsent: (req: TransferRequest, accepted: boolean, alsoTrust: boolean) => void;
+  attention?: { transferId: string; nonce: number } | null;
   pairedQr: QrPairingResult | null;
   onOpenReceiveQr: () => void;
   onClearReceiveQr: () => void;
@@ -32,6 +34,7 @@ export function ReceiveView({
   incomingRequests,
   activeInboundProgress,
   onRespondConsent,
+  attention = null,
   pairedQr,
   onOpenReceiveQr,
   onClearReceiveQr,
@@ -116,12 +119,19 @@ export function ReceiveView({
         ) : (
           <div className="w-full max-w-xl space-y-3">
             {incomingRequests.map((req) => (
-              <div key={req.transferId} className="glass-elevated rounded-2xl p-5 space-y-4">
+              <AttentionCard
+                key={req.transferId}
+                transferId={req.transferId}
+                attention={attention}
+                className="cu-group ring-1 ring-[var(--accent)]/45 p-5 space-y-4"
+              >
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex items-center gap-3">
-                    <div className="w-10 h-10 rounded-xl bg-[var(--accent-soft)] text-[var(--accent)] flex items-center justify-center">
-                      <DeviceTypeIcon type={req.device.deviceType} className="w-5 h-5" />
-                    </div>
+                    <span className="cu-avatar-ring rounded-[10px]">
+                      <span className="cu-tile cu-tile-lg cu-tile-blue !w-10 !h-10 !rounded-[10px]">
+                        <DeviceTypeIcon type={req.device.deviceType} className="w-5 h-5" />
+                      </span>
+                    </span>
                     <div>
                       <div className="flex items-center gap-2">
                         <span className="text-[15px] font-semibold text-[var(--text-primary)]">
@@ -178,28 +188,29 @@ export function ReceiveView({
                 <div className="flex items-center justify-end gap-2 pt-1">
                   <button
                     onClick={() => onRespondConsent(req, false, false)}
-                    className="px-4 py-2 rounded-xl text-[13px] font-medium bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)] cursor-pointer transition-colors"
+                    className="cu-btn cu-btn-lg"
                   >
                     Decline
                   </button>
                   {!req.trusted && (
                     <button
                       onClick={() => onRespondConsent(req, true, true)}
-                      className="px-3.5 py-2 rounded-xl text-[13px] font-medium border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)] flex items-center gap-1.5 cursor-pointer transition-colors"
+                      className="cu-btn cu-btn-lg cu-btn-tint"
                     >
                       <ShieldCheck className="w-3.5 h-3.5 text-[var(--accent)]" />
                       Trust & Accept
                     </button>
                   )}
                   <button
+                    data-accept
                     onClick={() => onRespondConsent(req, true, false)}
-                    className="px-4 py-2 rounded-xl text-[13px] font-medium bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white flex items-center gap-1.5 cursor-pointer transition-colors"
+                    className="cu-btn cu-btn-lg cu-btn-primary"
                   >
                     <Check className="w-4 h-4" />
                     Accept
                   </button>
                 </div>
-              </div>
+              </AttentionCard>
             ))}
 
             {progressList.map((prog) => {
@@ -230,7 +241,7 @@ export function ReceiveView({
                   </div>
                   <div className="h-2 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
                     <div
-                      className="h-full rounded-full bg-[var(--accent)] transition-all duration-150"
+                      className="h-full rounded-full bg-[var(--accent)] transition-[width] duration-500 ease-[cubic-bezier(0.32,0.72,0,1)]"
                       style={{ width: `${pct}%` }}
                     />
                   </div>

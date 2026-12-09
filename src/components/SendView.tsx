@@ -12,7 +12,7 @@ import {
   Type,
   X,
 } from "lucide-react";
-import { formatBytes, formatEta, formatSpeed } from "../lib/format";
+import { detectTextKind, formatBytes, formatEta, formatSpeed, stripPort } from "../lib/format";
 import { readClipboardText } from "../lib/tauri";
 import type {
   RemoteDeviceInfo,
@@ -76,11 +76,7 @@ export function SendView({
     }
   }, [prefillText]);
 
-  const detectedTextKind: TextKind = useMemo(() => {
-    const t = textDraft.trim();
-    if (t.startsWith("https://") || t.startsWith("http://")) return "url";
-    return "plain";
-  }, [textDraft]);
+  const detectedTextKind: TextKind = useMemo(() => detectTextKind(textDraft), [textDraft]);
 
   const sortedDevices = useMemo(() => {
     return [...devices].sort((a, b) => {
@@ -345,7 +341,7 @@ export function SendView({
             <div className="space-y-2">
               <div className="h-2 rounded-full bg-[var(--bg-subtle)] overflow-hidden">
                 <div
-                  className="h-full rounded-full bg-[var(--accent)] transition-all duration-150"
+                  className="h-full rounded-full bg-[var(--accent)] transition-[width] duration-500 ease-[cubic-bezier(0.32,0.72,0,1)]"
                   style={{
                     width: `${
                       activeOutbound.progress.totalBytes > 0
@@ -450,7 +446,7 @@ export function SendView({
 
                   <div className="flex items-center justify-between pt-1">
                     <span className="text-[11px] text-[var(--text-tertiary)] tabular-nums">
-                      {dev.addresses[0]?.split(":")[0] ?? "Local"}
+                      {stripPort(dev.addresses[0]) ?? "Local"}
                     </span>
                     <span
                       className={`px-2.5 py-1 rounded-lg text-[11.5px] font-medium ${

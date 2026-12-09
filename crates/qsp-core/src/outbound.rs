@@ -8,17 +8,18 @@ use prost::Message;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use tokio::fs::File;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
 use tokio::time::{interval, timeout};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::crypto::{SecureChannel, Ukey2ClientHandshake};
 use crate::endpoint::EndpointInfo;
 use crate::error::{CancellationReason, QspError, Result};
 use crate::framing::{
-    configure_turbo_socket, read_frame, write_frame, FILE_CHUNK_SIZE, SANE_FRAME_LENGTH,
+    configure_turbo_socket, read_frame, send_secure, write_frame, FILE_CHUNK_SIZE,
+    SANE_FRAME_LENGTH,
 };
 use crate::inbound::{
     build_ack_safe_disconnect, build_keepalive_frame, rand_id, send_bytes_payload,
@@ -60,6 +61,10 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const CONSENT_TIMEOUT: Duration = Duration::from_secs(65);
 const ACK_TIMEOUT: Duration = Duration::from_secs(30);
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
+/// How long to wait for the receiver to ack/close after a text payload.
+const TEXT_ACK_WAIT: Duration = Duration::from_secs(3);
+/// How long to wait for the peer's disconnect ack / EOF before dropping the socket.
+const DISCONNECT_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
 pub enum OutboundPayload {
@@ -194,11 +199,27 @@ pub async fn run_outbound_session(
         peer_fingerprint: keys.peer_fingerprint.clone(),
     });
 
-    // 3. Wait for peer ConnectionResponse (plaintext)
-    let peer_resp_raw = timeout(HANDSHAKE_TIMEOUT, read_frame(&mut reader))
-        .await
-        .map_err(|_| QspError::Canceled(CancellationReason::TimedOut))??;
-    let peer_resp = OfflineFrame::decode(peer_resp_raw.as_slice())?;
+    // 3. Wait for peer ConnectionResponse (plaintext). Keep-alives and unrelated frames are
+    // skipped, bounded by one overall deadline.
+    let resp_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+    let peer_resp = loop {
+        let raw = match tokio::time::timeout_at(resp_deadline, read_frame(&mut reader)).await {
+            Ok(r) => r?,
+            Err(_) => return Err(QspError::Timeout("ConnectionResponse")),
+        };
+        match OfflineFrame::decode(raw.as_slice()) {
+            Ok(off)
+                if off.v1.as_ref().and_then(|v| v.connection_response.as_ref()).is_some() =>
+            {
+                break off;
+            }
+            Ok(off) => debug!(
+                "Skipping frame type {:?} while awaiting ConnectionResponse",
+                off.v1.as_ref().and_then(|v| v.r#type)
+            ),
+            Err(e) => debug!("Skipping undecodable frame while awaiting ConnectionResponse: {e}"),
+        }
+    };
     let accepted = peer_resp
         .v1
         .as_ref()
@@ -206,29 +227,23 @@ pub async fn run_outbound_session(
         .and_then(|cr| cr.response)
         == Some(ResponseStatus::Accept as i32);
     if !accepted {
-        return Err(QspError::Protocol(
-            "Connection rejected by recipient".into(),
-        ));
+        warn!("Peer rejected the connection (ConnectionResponse != Accept)");
+        return Err(QspError::Canceled(CancellationReason::UserRejected));
     }
 
     // Encrypted channel active
     let mut rx_channel = SecureChannel::new(&keys);
     let tx_channel = Arc::new(Mutex::new(SecureChannel::new(&keys)));
 
+    // All sends go through send_secure (writer lock, then channel lock, held across the
+    // write) so sequence numbers reach the wire in order from every task.
     let send_encrypted = {
         let writer = Arc::clone(&writer);
         let tx_channel = Arc::clone(&tx_channel);
         move |frame: OfflineFrame| {
             let writer = Arc::clone(&writer);
             let tx_channel = Arc::clone(&tx_channel);
-            async move {
-                let encrypted = {
-                    let mut ch = tx_channel.lock().await;
-                    ch.encrypt_frame(frame.encode_to_vec())?
-                };
-                let mut w = writer.lock().await;
-                write_frame(&mut *w, &encrypted).await
-            }
+            async move { send_secure(&writer, &tx_channel, frame.encode_to_vec()).await }
         }
     };
 
@@ -241,15 +256,10 @@ pub async fn run_outbound_session(
         loop {
             ticker.tick().await;
             let ka = build_keepalive_frame(false);
-            let encrypted = {
-                let mut ch = keepalive_tx.lock().await;
-                match ch.encrypt_frame(ka.encode_to_vec()) {
-                    Ok(b) => b,
-                    Err(_) => break,
-                }
-            };
-            let mut w = keepalive_writer.lock().await;
-            if write_frame(&mut *w, &encrypted).await.is_err() {
+            if send_secure(&keepalive_writer, &keepalive_tx, ka.encode_to_vec())
+                .await
+                .is_err()
+            {
                 break;
             }
         }
@@ -264,7 +274,15 @@ pub async fn run_outbound_session(
         loop {
             let raw = match read_frame(&mut reader).await {
                 Ok(r) => r,
-                Err(QspError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                Err(QspError::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::BrokenPipe
+                    ) =>
+                {
                     let _ = rx_ev_tx.send(OutboundReadEvent::Closed).await;
                     break;
                 }
@@ -294,10 +312,7 @@ pub async fn run_outbound_session(
                 Ok(OfflineFrameType::KeepAlive) => {
                     if v1.keep_alive.as_ref().and_then(|k| k.ack) != Some(true) {
                         let ka = build_keepalive_frame(true);
-                        if let Ok(enc) = ack_tx.lock().await.encrypt_frame(ka.encode_to_vec()) {
-                            let mut w = ack_writer.lock().await;
-                            let _ = write_frame(&mut *w, &enc).await;
-                        }
+                        let _ = send_secure(&ack_writer, &ack_tx, ka.encode_to_vec()).await;
                     }
                 }
                 Ok(OfflineFrameType::Disconnection) => {
@@ -306,11 +321,7 @@ pub async fn run_outbound_session(
                             let _ = rx_ev_tx.send(OutboundReadEvent::SafeDisconnectAck).await;
                         } else if d.request_safe_to_disconnect == Some(true) {
                             let ack = build_ack_safe_disconnect();
-                            if let Ok(enc) = ack_tx.lock().await.encrypt_frame(ack.encode_to_vec())
-                            {
-                                let mut w = ack_writer.lock().await;
-                                let _ = write_frame(&mut *w, &enc).await;
-                            }
+                            let _ = send_secure(&ack_writer, &ack_tx, ack.encode_to_vec()).await;
                         }
                     }
                     let _ = rx_ev_tx.send(OutboundReadEvent::Closed).await;
@@ -405,9 +416,15 @@ pub async fn run_outbound_session(
     .await;
 
     keepalive_task.abort();
+    // Close the write half gracefully (FIN after queued data) so the peer sees a clean EOF.
+    {
+        let mut w = writer.lock().await;
+        let _ = w.shutdown().await;
+    }
     reader_task.abort();
 
     if let Err(ref e) = res {
+        warn!("Outbound transfer {transfer_id} failed: {}", e.technical());
         let _ = event_tx.send(QspEvent::TransferFailed {
             transfer_id,
             direction: TransferDirection::Outbound,
@@ -460,12 +477,13 @@ where
     send_bytes_payload(send_encrypted, pke.encode_to_vec(), rand_id()).await?;
 
     // Wait for peer PairedKeyEncryption
-    let peer_pke = recv_sharing_or_cancel(rx_ev_rx, cancel_rx, HANDSHAKE_TIMEOUT).await?;
-    if peer_pke.v1.as_ref().and_then(|v| v.r#type)
-        != Some(SharingFrameType::PairedKeyEncryption as i32)
-    {
-        return Err(QspError::Protocol("Expected PairedKeyEncryption".into()));
-    }
+    let _peer_pke = recv_sharing_or_cancel(
+        rx_ev_rx,
+        cancel_rx,
+        HANDSHAKE_TIMEOUT,
+        Some(SharingFrameType::PairedKeyEncryption),
+    )
+    .await?;
 
     // 5. Send PairedKeyResult(UNABLE) and receive peer PairedKeyResult
     let pkr = SharingFrame {
@@ -481,11 +499,13 @@ where
     };
     send_bytes_payload(send_encrypted, pkr.encode_to_vec(), rand_id()).await?;
 
-    let peer_pkr = recv_sharing_or_cancel(rx_ev_rx, cancel_rx, HANDSHAKE_TIMEOUT).await?;
-    if peer_pkr.v1.as_ref().and_then(|v| v.r#type) != Some(SharingFrameType::PairedKeyResult as i32)
-    {
-        return Err(QspError::Protocol("Expected PairedKeyResult".into()));
-    }
+    let _peer_pkr = recv_sharing_or_cancel(
+        rx_ev_rx,
+        cancel_rx,
+        HANDSHAKE_TIMEOUT,
+        Some(SharingFrameType::PairedKeyResult),
+    )
+    .await?;
 
     // 6. Send Introduction
     let mut pending_acks: HashSet<i64> = HashSet::new();
@@ -563,7 +583,7 @@ where
 
     // 7. Wait for consent Response
     let resp = loop {
-        let sf = recv_sharing_or_cancel(rx_ev_rx, cancel_rx, CONSENT_TIMEOUT).await?;
+        let sf = recv_sharing_or_cancel(rx_ev_rx, cancel_rx, CONSENT_TIMEOUT, None).await?;
         let Some(v1) = sf.v1 else { continue };
         match SharingFrameType::try_from(v1.r#type.unwrap_or(0)) {
             Ok(SharingFrameType::Cancel) => {
@@ -613,6 +633,55 @@ where
             let pid = text_payload_id.unwrap();
             send_bytes_payload(send_encrypted, content.as_bytes().to_vec(), pid).await?;
             sent_text_content = Some((content.clone(), *kind));
+
+            // The text is delivered once written. Give the peer a short window to ack or
+            // close (so it can process the payload before we tear the connection down).
+            // Anything that goes wrong after this point must not fail the send.
+            let mut peer_closed = false;
+            let deadline = Instant::now() + TEXT_ACK_WAIT;
+            loop {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    debug!("No PayloadAck for text within {TEXT_ACK_WAIT:?}; continuing");
+                    break;
+                }
+                match timeout(rem, rx_ev_rx.recv()).await {
+                    Ok(Some(OutboundReadEvent::PayloadAck(p))) if p == pid => break,
+                    Ok(Some(OutboundReadEvent::SafeDisconnectAck)) => break,
+                    Ok(Some(OutboundReadEvent::Closed)) | Ok(None) => {
+                        peer_closed = true;
+                        break;
+                    }
+                    Ok(Some(OutboundReadEvent::Error(e))) => {
+                        if matches!(e, QspError::Canceled(_)) {
+                            return Err(e);
+                        }
+                        warn!("Ignoring post-delivery error after text send: {}", e.technical());
+                        peer_closed = true;
+                        break;
+                    }
+                    Ok(Some(_)) => {}
+                    Err(_) => break,
+                }
+            }
+            if !peer_closed {
+                let _ = send_disconnection(send_encrypted).await;
+                // Brief wait for the peer's safe-disconnect ack or EOF.
+                let dl = Instant::now() + DISCONNECT_WAIT;
+                loop {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    match timeout(rem, rx_ev_rx.recv()).await {
+                        Ok(Some(OutboundReadEvent::SafeDisconnectAck))
+                        | Ok(Some(OutboundReadEvent::Closed))
+                        | Ok(None)
+                        | Err(_) => break,
+                        Ok(Some(_)) => {}
+                    }
+                }
+            }
         }
         OutboundPayload::Files(_) => {
             let total_files = scheduled_files.len();
@@ -699,6 +768,7 @@ where
 
             loop {
                 tokio::select! {
+                    biased;
                     _ = &mut *cancel_rx => {
                         file_reader_task.abort();
                         let _ = send_cancel_and_disconnect(send_encrypted).await;
@@ -723,7 +793,15 @@ where
                             }
                             Some(OutboundReadEvent::Closed) | None => {
                                 file_reader_task.abort();
-                                return Err(QspError::Protocol("Connection closed during transfer".into()));
+                                if completed_files == total_files && pending_acks.is_empty() {
+                                    // Everything was sent and acknowledged; the peer just hung up.
+                                    break;
+                                }
+                                warn!(
+                                    "Peer closed mid-transfer: {completed_files}/{total_files} files sent, {} unacked",
+                                    pending_acks.len()
+                                );
+                                return Err(QspError::PeerClosed);
                             }
                             _ => {}
                         }
@@ -814,9 +892,8 @@ where
                 while !pending_acks.is_empty() {
                     let rem = deadline.saturating_duration_since(Instant::now());
                     if rem.is_zero() {
-                        return Err(QspError::Protocol(
-                            "Receiver did not acknowledge saving the files.".into(),
-                        ));
+                        warn!("Receiver did not ack {} file(s) within {:?}", pending_acks.len(), ACK_TIMEOUT);
+                        return Err(QspError::Timeout("file save acknowledgement"));
                     }
                     match timeout(rem, rx_ev_rx.recv()).await {
                         Ok(Some(OutboundReadEvent::PayloadAck(pid))) => {
@@ -825,9 +902,14 @@ where
                         Ok(Some(OutboundReadEvent::SafeDisconnectAck)) => {
                             pending_acks.clear();
                         }
-                        Ok(Some(OutboundReadEvent::Closed)) => {
-                            // Some peers close immediately after sending final ack/saving
-                            break;
+                        Ok(Some(OutboundReadEvent::Closed)) | Ok(None) => {
+                            // Acks arrive before Closed (ordered channel), so anything still
+                            // pending here was never acknowledged.
+                            if pending_acks.is_empty() {
+                                break;
+                            }
+                            warn!("Peer closed with {} file(s) unacknowledged", pending_acks.len());
+                            return Err(QspError::PeerClosed);
                         }
                         Ok(Some(OutboundReadEvent::Error(e))) => return Err(e),
                         _ => {}
@@ -837,7 +919,9 @@ where
         }
     }
 
-    let _ = send_disconnection(send_encrypted).await;
+    if matches!(payload, OutboundPayload::Files(_)) {
+        let _ = send_disconnection(send_encrypted).await;
+    }
 
     let elapsed_ms = start_time.elapsed().as_millis() as u64;
     let avg_bps = if elapsed_ms > 0 {
@@ -877,12 +961,13 @@ async fn recv_sharing_or_cancel(
     rx_ev_rx: &mut mpsc::Receiver<OutboundReadEvent>,
     cancel_rx: &mut oneshot::Receiver<()>,
     dur: Duration,
+    expected: Option<SharingFrameType>,
 ) -> Result<SharingFrame> {
     let deadline = Instant::now() + dur;
     loop {
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
-            return Err(QspError::Canceled(CancellationReason::TimedOut));
+            return Err(QspError::Timeout("sharing frame"));
         }
         tokio::select! {
             _ = &mut *cancel_rx => {
@@ -890,11 +975,21 @@ async fn recv_sharing_or_cancel(
             }
             ev = timeout(rem, rx_ev_rx.recv()) => {
                 match ev {
-                    Err(_) => return Err(QspError::Canceled(CancellationReason::TimedOut)),
-                    Ok(Some(OutboundReadEvent::Sharing(sf))) => return Ok(*sf),
+                    Err(_) => return Err(QspError::Timeout("sharing frame")),
+                    Ok(Some(OutboundReadEvent::Sharing(sf))) => {
+                        let Some(want) = expected else { return Ok(*sf) };
+                        let ty = sf.v1.as_ref().and_then(|v| v.r#type);
+                        if ty == Some(want as i32) {
+                            return Ok(*sf);
+                        }
+                        if ty == Some(SharingFrameType::Cancel as i32) {
+                            return Err(QspError::Canceled(CancellationReason::UserCanceled));
+                        }
+                        warn!("Skipping sharing frame {ty:?} while awaiting {want:?}");
+                    }
                     Ok(Some(OutboundReadEvent::Error(e))) => return Err(e),
                     Ok(Some(OutboundReadEvent::Closed)) | Ok(None) => {
-                        return Err(QspError::Protocol("Connection closed by peer".into()));
+                        return Err(QspError::PeerClosed);
                     }
                     Ok(Some(_)) => {}
                 }

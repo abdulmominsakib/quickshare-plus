@@ -68,25 +68,28 @@ impl EndpointInfo {
     }
 
     pub fn parse(data: &[u8]) -> Option<Self> {
-        if data.len() <= 17 {
+        // 1 flag byte + 16 salt/metadata-key bytes; a hidden-name payload is exactly 17 bytes.
+        if data.len() < 17 {
             return None;
         }
         let has_name = (data[0] & 0x10) == 0;
         let device_type = DeviceType::from_raw((data[0] & 0x0E) >> 1);
 
         let mut offset = 17usize;
-        let name = if has_name {
-            let name_len = *data.get(offset)? as usize;
-            offset += 1;
-            let end = offset.checked_add(name_len)?;
-            if end > data.len() {
-                return None;
+        let name = match (has_name, data.get(offset)) {
+            (true, Some(&len_byte)) => {
+                let name_len = len_byte as usize;
+                offset += 1;
+                let end = offset.checked_add(name_len)?;
+                if end > data.len() {
+                    return None;
+                }
+                let s = String::from_utf8(data[offset..end].to_vec()).ok()?;
+                offset = end;
+                Some(s)
             }
-            let s = String::from_utf8(data[offset..end].to_vec()).ok()?;
-            offset = end;
-            Some(s)
-        } else {
-            None
+            // Hidden name, or visible flag but no name-length byte: treat as no name.
+            _ => None,
         };
 
         let mut qr_code_data = None;

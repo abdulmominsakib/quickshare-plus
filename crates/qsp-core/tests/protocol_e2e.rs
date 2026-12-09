@@ -433,3 +433,291 @@ async fn test_e2e_rejected_transfer_cleans_up_partials() {
     let _ = std::fs::remove_dir_all(&recv_dir);
     let _ = std::fs::remove_dir_all(&src_dir);
 }
+
+// ---------------------------------------------------------------------------
+// Regression tests for the "protocol error" reports
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_endpoint_info_hidden_name_17_bytes_parses() {
+    // flag byte: visibility bit (0x10) set => hidden name, device type 1 (phone) in bits 1..3
+    let mut raw = vec![0x10 | (1 << 1)];
+    raw.extend_from_slice(&[0xAB; 16]);
+    assert_eq!(raw.len(), 17);
+    let ei = EndpointInfo::parse(&raw).expect("17-byte hidden endpoint_info must parse");
+    assert!(ei.name.is_none());
+    assert_eq!(ei.device_type, DeviceType::from_raw(1));
+
+    // Visible flag but the name-length byte is missing: tolerated as "no name".
+    let mut raw2 = vec![0x00];
+    raw2.extend_from_slice(&[0x01; 16]);
+    assert!(EndpointInfo::parse(&raw2).expect("parse").name.is_none());
+
+    // Genuinely too short is still rejected.
+    assert!(EndpointInfo::parse(&raw[..16]).is_none());
+}
+
+#[test]
+fn test_user_facing_errors_are_human() {
+    use qsp_core::QspError;
+    for e in [
+        QspError::Protocol("Expected PairedKeyResult".into()),
+        QspError::MissingField("introduction"),
+        QspError::PeerClosed,
+        QspError::DeviceUnavailable,
+        QspError::Timeout("handshake"),
+        QspError::Io(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
+    ] {
+        let m = e.user_message();
+        assert!(!m.contains("Protocol error"), "{m}");
+        assert!(!m.contains("Missing required"), "{m}");
+        assert!(!m.contains("Expected PairedKeyResult"), "{m}");
+    }
+    assert_eq!(QspError::PeerClosed.user_message(), "The other device closed the connection.");
+}
+
+#[tokio::test]
+async fn test_secure_send_keeps_sequence_order_under_concurrency() {
+    use qsp_core::framing::{read_frame, send_secure};
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    let client = Ukey2ClientHandshake::start();
+    let server = Ukey2ServerHandshake::handle_client_init(&client.client_init_raw).unwrap();
+    let ckeys = client.finish(server.server_init_bytes()).unwrap();
+    let skeys = server.finish(&client.client_finish_raw).unwrap();
+
+    let (a, b) = tokio::io::duplex(64 * 1024);
+    let (_ar, aw) = tokio::io::split(a);
+    let (mut br, _bw) = tokio::io::split(b);
+    let writer = Arc::new(Mutex::new(aw));
+    let tx = Arc::new(Mutex::new(SecureChannel::new(&ckeys)));
+
+    const TASKS: usize = 16;
+    const PER: usize = 40;
+    let mut handles = Vec::new();
+    for t in 0..TASKS {
+        let (w, c) = (Arc::clone(&writer), Arc::clone(&tx));
+        handles.push(tokio::spawn(async move {
+            for i in 0..PER {
+                send_secure(&w, &c, format!("t{t}-{i}").into_bytes()).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        }));
+    }
+    let mut rx = SecureChannel::new(&skeys);
+    for _ in 0..TASKS * PER {
+        let raw = timeout(Duration::from_secs(10), read_frame(&mut br))
+            .await
+            .expect("read timeout")
+            .unwrap();
+        // decrypt_frame errors with "Sequence mismatch" if frames hit the wire out of order
+        rx.decrypt_frame(&raw).expect("frames must arrive in sequence order");
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+}
+
+/// A minimal Android-like receiver: skips nothing, sends plaintext + encrypted keep-alives
+/// before the real frames, acks the text payload, and then closes the socket immediately.
+#[tokio::test]
+async fn test_text_send_succeeds_when_peer_closes_right_after_ack() {
+    use prost::Message;
+    use qsp_core::framing::{read_frame, send_secure, write_frame};
+    use qsp_core::inbound::{build_keepalive_frame, send_bytes_payload};
+    use qsp_core::proto::offline::{
+        offline_frame::Version as OV,
+        payload_transfer_frame::{PacketType, PayloadHeader},
+        v1_frame::FrameType as OT, ConnectionResponseFrame, OfflineFrame, PayloadTransferFrame,
+        V1Frame,
+    };
+    use qsp_core::proto::offline::connection_response_frame::ResponseStatus;
+    use qsp_core::proto::sharing_nearby::{
+        connection_response_frame::Status as SStatus, frame::Version as SV,
+        v1_frame::FrameType as ST, ConnectionResponseFrame as SResp, Frame as SFrame,
+        PairedKeyEncryptionFrame, PairedKeyResultFrame, V1Frame as SV1,
+    };
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let peer = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (mut rd, wr) = stream.into_split();
+        let wr = Arc::new(Mutex::new(wr));
+
+        let _conn_req = read_frame(&mut rd).await.unwrap();
+        let client_init = read_frame(&mut rd).await.unwrap();
+        let hs = Ukey2ServerHandshake::handle_client_init(&client_init).unwrap();
+        write_frame(&mut *wr.lock().await, hs.server_init_bytes()).await.unwrap();
+        let finish = read_frame(&mut rd).await.unwrap();
+        let keys = hs.finish(&finish).unwrap();
+        let _client_resp = read_frame(&mut rd).await.unwrap();
+
+        // Plaintext keep-alive first (must be skipped), then ConnectionResponse(Accept)
+        let ka = build_keepalive_frame(false);
+        write_frame(&mut *wr.lock().await, &ka.encode_to_vec()).await.unwrap();
+        #[allow(deprecated)]
+        let resp = OfflineFrame {
+            version: Some(OV::V1 as i32),
+            v1: Some(V1Frame {
+                r#type: Some(OT::ConnectionResponse as i32),
+                connection_response: Some(ConnectionResponseFrame {
+                    response: Some(ResponseStatus::Accept as i32),
+                    status: Some(0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        };
+        write_frame(&mut *wr.lock().await, &resp.encode_to_vec()).await.unwrap();
+
+        let tx = Arc::new(Mutex::new(SecureChannel::new(&keys)));
+        let mut rx = SecureChannel::new(&keys);
+        let send = |f: OfflineFrame| {
+            let (w, t) = (Arc::clone(&wr), Arc::clone(&tx));
+            async move { send_secure(&w, &t, f.encode_to_vec()).await }
+        };
+
+        // Encrypted keep-alive before any sharing frame
+        send(build_keepalive_frame(false)).await.unwrap();
+
+        let sharing = |ty: ST, body: SV1| SFrame {
+            version: Some(SV::V1 as i32),
+            v1: Some(SV1 { r#type: Some(ty as i32), ..body }),
+        };
+        let pke = sharing(
+            ST::PairedKeyEncryption,
+            SV1 {
+                paired_key_encryption: Some(PairedKeyEncryptionFrame {
+                    signed_data: Some(vec![0; 72]),
+                    secret_id_hash: Some(vec![0; 6]),
+                    optional_signed_data: None,
+                    qr_code_handshake_data: None,
+                }),
+                ..Default::default()
+            },
+        );
+        send_bytes_payload(&send, pke.encode_to_vec(), 11).await.unwrap();
+        let pkr = sharing(
+            ST::PairedKeyResult,
+            SV1 {
+                paired_key_result: Some(PairedKeyResultFrame { status: Some(3), os_type: None }),
+                ..Default::default()
+            },
+        );
+        send_bytes_payload(&send, pkr.encode_to_vec(), 12).await.unwrap();
+
+        let (_, _pke) = next_payload(&mut rd, &mut rx).await;
+        let (_, _pkr) = next_payload(&mut rd, &mut rx).await;
+        let (_, intro_bytes) = next_payload(&mut rd, &mut rx).await;
+        let intro = SFrame::decode(intro_bytes.as_slice()).unwrap();
+        let text_pid = intro.v1.unwrap().introduction.unwrap().text_metadata[0].payload_id.unwrap();
+
+        let accept = sharing(
+            ST::Response,
+            SV1 {
+                connection_response: Some(SResp {
+                    status: Some(SStatus::Accept as i32),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        send_bytes_payload(&send, accept.encode_to_vec(), 13).await.unwrap();
+
+        let (pid, text) = next_payload(&mut rd, &mut rx).await;
+        assert_eq!(pid, text_pid);
+
+        // Ack the text, then hang up immediately.
+        send(OfflineFrame {
+            version: Some(OV::V1 as i32),
+            v1: Some(V1Frame {
+                r#type: Some(OT::PayloadTransfer as i32),
+                payload_transfer: Some(PayloadTransferFrame {
+                    packet_type: Some(PacketType::PayloadAck as i32),
+                    payload_header: Some(PayloadHeader { id: Some(pid), ..Default::default() }),
+                    payload_chunk: None,
+                    control_message: None,
+                }),
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+        String::from_utf8(text).unwrap()
+        // sockets dropped here => immediate close
+    });
+
+    let sender = QuickShareManager::start(ManagerConfig {
+        device_name: "TextTxMac".into(),
+        download_dir: temp_dir("tx_text_close"),
+        listen_port: 0,
+        visibility: VisibilityMode::Paused,
+        trusted_fingerprints: HashSet::new(),
+        auto_accept_trusted: false,
+        auto_accept_qr: false,
+    })
+    .await
+    .unwrap();
+    let mut events = sender.subscribe();
+    let target = RemoteDeviceInfo {
+        id: "mock-android".into(),
+        name: "Mock".into(),
+        device_type: DeviceType::Phone,
+        addresses: vec![SocketAddr::from(([127, 0, 0, 1], port))],
+        port,
+        qr_paired: false,
+        fingerprint: None,
+    };
+    sender
+        .send_text_to_device(target, "hello from mac".into(), TextKind::Plain)
+        .await
+        .unwrap();
+
+    let outcome = timeout(Duration::from_secs(15), async {
+        loop {
+            match events.recv().await {
+                Ok(QspEvent::TransferCompleted { .. }) => return Ok(()),
+                Ok(QspEvent::TransferFailed { error, .. }) => return Err(error),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("text transfer outcome timeout");
+    assert!(outcome.is_ok(), "send must succeed, got failure: {outcome:?}");
+    assert_eq!(peer.await.unwrap(), "hello from mac");
+    sender.shutdown();
+}
+
+/// Read one complete BYTES payload: (payload_id, bytes). Skips keep-alives, acks, etc.
+async fn next_payload(
+    rd: &mut tokio::net::tcp::OwnedReadHalf,
+    rx: &mut SecureChannel,
+) -> (i64, Vec<u8>) {
+    use prost::Message;
+    use qsp_core::framing::read_frame;
+    use qsp_core::proto::offline::{
+        payload_transfer_frame::{payload_chunk::Flags, PacketType},
+        OfflineFrame,
+    };
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let raw = read_frame(rd).await.unwrap();
+        let plain = rx.decrypt_frame(&raw).unwrap();
+        let off = OfflineFrame::decode(plain.as_slice()).unwrap();
+        let Some(pt) = off.v1.and_then(|v| v.payload_transfer) else { continue };
+        if pt.packet_type != Some(PacketType::Data as i32) {
+            continue;
+        }
+        let (h, c) = (pt.payload_header.unwrap(), pt.payload_chunk.unwrap());
+        buf.extend_from_slice(&c.body.unwrap_or_default());
+        if c.flags.unwrap_or(0) & (Flags::LastChunk as i32) != 0 {
+            return (h.id.unwrap(), buf);
+        }
+    }
+}

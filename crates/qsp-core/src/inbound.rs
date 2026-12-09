@@ -17,7 +17,9 @@ use uuid::Uuid;
 use crate::crypto::{build_ukey2_alert, SecureChannel, Ukey2ServerHandshake};
 use crate::endpoint::EndpointInfo;
 use crate::error::{CancellationReason, QspError, Result};
-use crate::framing::{configure_turbo_socket, read_frame, write_frame, SANE_FRAME_LENGTH};
+use crate::framing::{
+    configure_turbo_socket, read_frame, send_secure, write_frame, SANE_FRAME_LENGTH,
+};
 use crate::proto::offline::{
     connection_response_frame::ResponseStatus,
     offline_frame::Version as OfflineVersion,
@@ -41,14 +43,17 @@ use crate::proto::sharing_nearby::{
 };
 use crate::qr::QuickShareQrCode;
 use crate::safety::{
-    has_enough_disk_space, safe_destination_path, temporary_part_path, verify_inside_root,
+    commit_no_replace, create_dirs_inside_root, has_enough_disk_space, safe_destination_path,
+    temporary_part_path,
 };
 use crate::types::{
-    CompletedTransfer, IncomingFileMeta, IncomingTextMeta, QspEvent, RemoteDeviceInfo,
+    CompletedTransfer, DeviceType, IncomingFileMeta, IncomingTextMeta, QspEvent, RemoteDeviceInfo,
     TextKind, TransferDirection, TransferProgress, TransferRequest, VisibilityMode,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Overall budget for the whole pre-encryption handshake (cannot be extended by idle frames).
+const PRE_AUTH_DEADLINE: Duration = Duration::from_secs(30);
 const CONSENT_TIMEOUT: Duration = Duration::from_secs(60);
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -84,7 +89,8 @@ enum DiskCmd {
         payload_id: i64,
         destination: PathBuf,
         temp_path: PathBuf,
-        ack: oneshot::Sender<Result<()>>,
+        download_root: PathBuf,
+        ack: oneshot::Sender<Result<PathBuf>>,
     },
     AbortAll,
 }
@@ -105,9 +111,10 @@ pub async fn run_inbound_session(
     let (mut reader, writer_raw) = stream.into_split();
     let writer = Arc::new(Mutex::new(writer_raw));
 
+    let hs_deadline = tokio::time::Instant::now() + PRE_AUTH_DEADLINE;
+
     // 1. Read ConnectionRequest
-    let req_bytes = timeout(HANDSHAKE_TIMEOUT, read_non_keepalive(&mut reader)).await
-        .map_err(|_| QspError::Canceled(CancellationReason::TimedOut))??;
+    let req_bytes = read_non_keepalive(&mut reader, hs_deadline).await?;
     let req_frame = OfflineFrame::decode(req_bytes.as_slice())?;
     let conn_req = req_frame
         .v1
@@ -118,7 +125,25 @@ pub async fn run_inbound_session(
         .endpoint_info
         .as_deref()
         .and_then(EndpointInfo::parse)
-        .ok_or_else(|| QspError::Protocol("Invalid endpoint_info".into()))?;
+        .unwrap_or_else(|| {
+            // Older/odd senders: fall back to the plain endpoint_name, else a generic device.
+            warn!(
+                "Unparsable endpoint_info ({} bytes); falling back to endpoint_name",
+                conn_req.endpoint_info.as_deref().map(<[u8]>::len).unwrap_or(0)
+            );
+            let name = conn_req
+                .endpoint_name
+                .as_deref()
+                .and_then(|b| String::from_utf8(b.to_vec()).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            EndpointInfo {
+                name,
+                device_type: DeviceType::Unknown,
+                qr_code_data: None,
+                vendor_id: None,
+            }
+        });
 
     let mut remote_device = RemoteDeviceInfo {
         id: conn_req
@@ -135,12 +160,12 @@ pub async fn run_inbound_session(
     };
 
     // 2. Read Ukey2ClientInit & send Ukey2ServerInit
-    let client_init_raw = timeout(HANDSHAKE_TIMEOUT, read_non_keepalive(&mut reader)).await
-        .map_err(|_| QspError::Canceled(CancellationReason::TimedOut))??;
+    let client_init_raw = read_non_keepalive(&mut reader, hs_deadline).await?;
     let server_hs = match Ukey2ServerHandshake::handle_client_init(&client_init_raw) {
         Ok(hs) => hs,
         Err(e) => {
-            let alert = build_ukey2_alert(AlertType::BadMessage, Some(&e.to_string()));
+            warn!("UKEY2 ClientInit rejected: {e:?}");
+            let alert = build_ukey2_alert(AlertType::BadMessage, Some(&format!("{e:?}")));
             let mut w = writer.lock().await;
             let _ = write_frame(&mut *w, &alert).await;
             return Err(e);
@@ -154,8 +179,7 @@ pub async fn run_inbound_session(
     // 3. Read Ukey2ClientFinish (tolerating early ConnectionResponse or KeepAlive)
     let mut early_conn_resp: Option<OfflineFrame> = None;
     let client_finish_raw = loop {
-        let raw = timeout(HANDSHAKE_TIMEOUT, read_frame(&mut reader)).await
-            .map_err(|_| QspError::Canceled(CancellationReason::TimedOut))??;
+        let raw = read_frame_by(&mut reader, hs_deadline).await?;
         if let Ok(off) = OfflineFrame::decode(raw.as_slice()) {
             if let Some(v1) = &off.v1 {
                 if v1.r#type == Some(OfflineFrameType::KeepAlive as i32) {
@@ -173,21 +197,21 @@ pub async fn run_inbound_session(
     let keys = server_hs.finish(&client_finish_raw)?;
     let mut peer_fingerprint = keys.peer_fingerprint.clone();
 
-    // 4. Wait for peer ConnectionResponse if not received early
+    // 4. Wait for peer ConnectionResponse if not received early. Keep-alives and
+    // unrelated frames are skipped (bounded by the overall handshake deadline).
     if early_conn_resp.is_none() {
         loop {
-            let raw = timeout(HANDSHAKE_TIMEOUT, read_frame(&mut reader)).await
-                .map_err(|_| QspError::Canceled(CancellationReason::TimedOut))??;
-            let off = OfflineFrame::decode(raw.as_slice())?;
-            if off.v1.as_ref().and_then(|v| v.r#type) == Some(OfflineFrameType::KeepAlive as i32) {
-                continue;
+            let raw = read_frame_by(&mut reader, hs_deadline).await?;
+            match OfflineFrame::decode(raw.as_slice()) {
+                Ok(off) => {
+                    let ty = off.v1.as_ref().and_then(|v| v.r#type);
+                    if ty == Some(OfflineFrameType::ConnectionResponse as i32) {
+                        break;
+                    }
+                    debug!("Skipping frame type {ty:?} while awaiting ConnectionResponse");
+                }
+                Err(e) => debug!("Skipping undecodable frame while awaiting ConnectionResponse: {e}"),
             }
-            if off.v1.as_ref().and_then(|v| v.r#type)
-                == Some(OfflineFrameType::ConnectionResponse as i32)
-            {
-                break;
-            }
-            return Err(QspError::Protocol("Expected ConnectionResponse".into()));
         }
     }
 
@@ -222,21 +246,15 @@ pub async fn run_inbound_session(
     let mut rx_channel = SecureChannel::new(&keys);
     let tx_channel = Arc::new(Mutex::new(SecureChannel::new(&keys)));
 
-    // Keep-alive sender helper
+    // All sends go through send_secure: writer lock first, then channel lock, held
+    // until the frame is written, so sequence numbers reach the wire in order.
     let send_encrypted = {
         let writer = Arc::clone(&writer);
         let tx_channel = Arc::clone(&tx_channel);
         move |frame: OfflineFrame| {
             let writer = Arc::clone(&writer);
             let tx_channel = Arc::clone(&tx_channel);
-            async move {
-                let encrypted = {
-                    let mut ch = tx_channel.lock().await;
-                    ch.encrypt_frame(frame.encode_to_vec())?
-                };
-                let mut w = writer.lock().await;
-                write_frame(&mut *w, &encrypted).await
-            }
+            async move { send_secure(&writer, &tx_channel, frame.encode_to_vec()).await }
         }
     };
 
@@ -249,15 +267,10 @@ pub async fn run_inbound_session(
         loop {
             ticker.tick().await;
             let ka = build_keepalive_frame(false);
-            let encrypted = {
-                let mut ch = keepalive_tx.lock().await;
-                match ch.encrypt_frame(ka.encode_to_vec()) {
-                    Ok(b) => b,
-                    Err(_) => break,
-                }
-            };
-            let mut w = keepalive_writer.lock().await;
-            if write_frame(&mut *w, &encrypted).await.is_err() {
+            if send_secure(&keepalive_writer, &keepalive_tx, ka.encode_to_vec())
+                .await
+                .is_err()
+            {
                 break;
             }
         }
@@ -282,6 +295,7 @@ pub async fn run_inbound_session(
     consent_registry.lock().await.remove(&transfer_id);
 
     if let Err(ref e) = result {
+        warn!("Inbound transfer {transfer_id} from {peer_addr} failed: {}", e.technical());
         let _ = event_tx.send(QspEvent::TransferFailed {
             transfer_id,
             direction: TransferDirection::Inbound,
@@ -339,7 +353,13 @@ where
     let mut payload_bufs: HashMap<i64, (i64, Vec<u8>)> = HashMap::new();
     let peer_pke = timeout(
         HANDSHAKE_TIMEOUT,
-        recv_next_sharing_frame(reader, rx_channel, send_encrypted, &mut payload_bufs),
+        recv_next_sharing_frame(
+            reader,
+            rx_channel,
+            send_encrypted,
+            &mut payload_bufs,
+            SharingFrameType::PairedKeyEncryption,
+        ),
     )
     .await
     .map_err(|_| QspError::Canceled(CancellationReason::TimedOut))??;
@@ -380,7 +400,13 @@ where
 
     let peer_pkr = timeout(
         HANDSHAKE_TIMEOUT,
-        recv_next_sharing_frame(reader, rx_channel, send_encrypted, &mut payload_bufs),
+        recv_next_sharing_frame(
+            reader,
+            rx_channel,
+            send_encrypted,
+            &mut payload_bufs,
+            SharingFrameType::PairedKeyResult,
+        ),
     )
     .await
     .map_err(|_| QspError::Canceled(CancellationReason::TimedOut))??;
@@ -391,7 +417,13 @@ where
     // 8. Receive IntroductionFrame
     let intro_frame = timeout(
         HANDSHAKE_TIMEOUT,
-        recv_next_sharing_frame(reader, rx_channel, send_encrypted, &mut payload_bufs),
+        recv_next_sharing_frame(
+            reader,
+            rx_channel,
+            send_encrypted,
+            &mut payload_bufs,
+            SharingFrameType::Introduction,
+        ),
     )
     .await
     .map_err(|_| QspError::Canceled(CancellationReason::TimedOut))??;
@@ -557,8 +589,7 @@ where
     // Ensure parent directories exist and verify safety
     for f in files_map.values() {
         if let Some(parent) = f.destination.parent() {
-            std::fs::create_dir_all(parent)?;
-            verify_inside_root(parent, &download_root)?;
+            create_dirs_inside_root(parent, &download_root)?;
         }
     }
 
@@ -602,6 +633,7 @@ where
                     payload_id,
                     destination,
                     temp_path,
+                    download_root,
                     ack,
                 } => {
                     let res = async {
@@ -610,8 +642,13 @@ where
                             let inner = bw.into_inner();
                             inner.sync_data().await?;
                         }
-                        tokio::fs::rename(&temp_path, &destination).await?;
-                        Ok(())
+                        // Never replace an existing file (destination was picked at consent time).
+                        let final_path = tokio::task::spawn_blocking(move || {
+                            commit_no_replace(&temp_path, &destination, &download_root)
+                        })
+                        .await
+                        .map_err(|e| QspError::Protocol(format!("Commit task failed: {e}")))??;
+                        Ok(final_path)
                     }
                     .await;
                     let _ = ack.send(res);
@@ -817,17 +854,21 @@ where
                                         payload_id: pid,
                                         destination: finished.destination.clone(),
                                         temp_path: finished.temp_path.clone(),
+                                        download_root: download_root.clone(),
                                         ack: ack_tx,
                                     })
                                     .await
                                     .map_err(|_| QspError::Protocol("Disk commit failure".into()))?;
-                                ack_rx
+                                let final_path = ack_rx
                                     .await
                                     .map_err(|_| QspError::Protocol("Disk writer dropped".into()))??;
 
-                                saved_paths.push(finished.destination);
+                                saved_paths.push(final_path);
                                 completed_files += 1;
-                                send_payload_ack(send_encrypted, header).await?;
+                                // Post-commit: the file is safely on disk, so an ack write failure must not fail the receive.
+                                if let Err(e) = send_payload_ack(send_encrypted, header).await {
+                                    warn!("Failed to send PayloadAck after commit (ignored): {e:?}");
+                                }
                             }
                         }
                         _ => {}
@@ -920,9 +961,22 @@ where
     Ok(())
 }
 
-async fn read_non_keepalive(reader: &mut tokio::net::tcp::OwnedReadHalf) -> Result<Vec<u8>> {
+async fn read_frame_by(
+    reader: &mut tokio::net::tcp::OwnedReadHalf,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<u8>> {
+    match tokio::time::timeout_at(deadline, read_frame(reader)).await {
+        Ok(r) => r,
+        Err(_) => Err(QspError::Timeout("handshake")),
+    }
+}
+
+async fn read_non_keepalive(
+    reader: &mut tokio::net::tcp::OwnedReadHalf,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<u8>> {
     loop {
-        let raw = read_frame(reader).await?;
+        let raw = read_frame_by(reader, deadline).await?;
         if let Ok(off) = OfflineFrame::decode(raw.as_slice()) {
             if off.v1.as_ref().and_then(|v| v.r#type) == Some(OfflineFrameType::KeepAlive as i32) {
                 continue;
@@ -937,6 +991,7 @@ async fn recv_next_sharing_frame<F, Fut>(
     rx_channel: &mut SecureChannel,
     send_encrypted: &F,
     payload_bufs: &mut HashMap<i64, (i64, Vec<u8>)>,
+    expected: SharingFrameType,
 ) -> Result<SharingFrame>
 where
     F: Fn(OfflineFrame) -> Fut,
@@ -999,7 +1054,21 @@ where
                 }
                 if is_last {
                     let (_, bytes) = payload_bufs.remove(&pid).unwrap();
-                    return Ok(SharingFrame::decode(bytes.as_slice())?);
+                    let sf = match SharingFrame::decode(bytes.as_slice()) {
+                        Ok(sf) => sf,
+                        Err(e) => {
+                            warn!("Skipping undecodable sharing frame while awaiting {expected:?}: {e}");
+                            continue;
+                        }
+                    };
+                    let ty = sf.v1.as_ref().and_then(|v| v.r#type);
+                    if ty == Some(expected as i32) {
+                        return Ok(sf);
+                    }
+                    if ty == Some(SharingFrameType::Cancel as i32) {
+                        return Err(QspError::Canceled(CancellationReason::UserCanceled));
+                    }
+                    warn!("Skipping sharing frame {ty:?} while awaiting {expected:?}");
                 }
             }
             other => {

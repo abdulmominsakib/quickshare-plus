@@ -89,7 +89,7 @@ export function Sidebar({
               <button
                 key={item.id}
                 onClick={() => onSelectTab(item.id)}
-                className={`w-full flex items-center justify-between px-3 py-2 rounded-[9px] text-[13px] font-medium transition-colors cursor-pointer ${
+                className={`w-full flex items-center justify-between px-2.5 h-[30px] rounded-[7px] text-[13px] font-medium transition-colors duration-150 ${
                   active
                     ? "bg-[var(--accent-soft)] text-[var(--accent)]"
                     : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"

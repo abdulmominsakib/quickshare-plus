@@ -115,6 +115,18 @@ export async function writeClipboardText(text: string): Promise<void> {
   await writeText(text);
 }
 
+export type SoundName = "incoming" | "sent" | "received" | "failed" | "copied";
+
+export async function listenAttention(
+  cb: (payload: { kind: string; transferId: string }) => void
+): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<{ kind: string; transferId: string }>("qsp:attention", (event) =>
+    cb(event.payload)
+  );
+}
+
 export const api = {
   getAppState: () => invoke<AppStateSnapshot>("get_app_state"),
   setTrayActivity: (activity: TrayActivityState) =>
@@ -167,6 +179,7 @@ export const api = {
   ) => invoke<UsbTransferResult>("usb_push_files", { serial, deviceName, localPaths, remoteDir }),
   usbMkdir: (serial: string, path: string) => invoke<void>("usb_mkdir", { serial, path }),
   usbDelete: (serial: string, paths: string[]) => invoke<void>("usb_delete", { serial, paths }),
+  previewSound: (name: SoundName) => invoke<void>("preview_sound", { name }),
   pickFiles: () => invoke<string[]>("pick_files"),
   pickFolders: () => invoke<string[]>("pick_folders"),
   pickDownloadDir: () => invoke<string | null>("pick_download_dir"),
@@ -180,6 +193,7 @@ const mockSettings: AppSettings = {
   autoAcceptTrusted: true,
   autoAcceptQr: true,
   notificationsEnabled: true,
+  soundEnabled: true,
   appearance: "system",
   favoriteDeviceIds: ["pix9"],
   autoCopyClipboard: "trusted_only",

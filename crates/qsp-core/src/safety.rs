@@ -124,7 +124,7 @@ pub fn expand_selection(roots: &[PathBuf]) -> Result<SelectionSummary> {
     }
 
     if summary.files.is_empty() {
-        return Err(QspError::Protocol(
+        return Err(QspError::Invalid(
             "No readable files found in the selected items.".into(),
         ));
     }
@@ -145,7 +145,8 @@ fn sanitize_component(raw: &str) -> Option<String> {
     let cleaned: String = raw
         .chars()
         .map(|c| match c {
-            '\0' | '?' | '%' | '*' | ':' | '|' | '"' | '<' | '>' | '=' => '_',
+            '?' | '%' | '*' | ':' | '|' | '"' | '<' | '>' | '=' => '_',
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => '_',
             other => other,
         })
         .collect();
@@ -153,8 +154,40 @@ fn sanitize_component(raw: &str) -> Option<String> {
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         None
     } else {
-        Some(trimmed.to_string())
+        Some(truncate_component(trimmed, MAX_COMPONENT_BYTES))
     }
+}
+
+const MAX_COMPONENT_BYTES: usize = 200;
+const MAX_PATH_COMPONENTS: usize = 32;
+
+/// Truncate to at most `max` bytes on a char boundary, keeping a (short) extension.
+fn truncate_component(name: &str, max: usize) -> String {
+    if name.len() <= max {
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 && name.len() - i <= 16 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    let mut end = max.saturating_sub(ext.len()).min(stem.len());
+    while end > 0 && !stem.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{}", &stem[..end], ext)
+}
+
+fn fold_key(p: &Path) -> String {
+    p.to_string_lossy().to_lowercase()
+}
+
+fn is_taken(candidate: &Path, reserved: &HashSet<PathBuf>) -> bool {
+    if candidate.exists() || reserved.contains(candidate) {
+        return true;
+    }
+    // APFS/HFS+ are usually case-insensitive: compare case-folded.
+    let key = fold_key(candidate);
+    reserved.iter().any(|r| fold_key(r) == key)
 }
 
 /// Sanitize a sender-provided relative path (supporting folders) and prevent traversal outside `download_root`.
@@ -164,10 +197,13 @@ pub fn safe_destination_path(
     download_root: &Path,
     reserved: &HashSet<PathBuf>,
 ) -> PathBuf {
-    let parts: Vec<String> = raw_name
+    let mut parts: Vec<String> = raw_name
         .split(['/', '\\'])
         .filter_map(sanitize_component)
         .collect();
+    if parts.len() > MAX_PATH_COMPONENTS {
+        parts.drain(..parts.len() - MAX_PATH_COMPONENTS);
+    }
 
     let mut target_dir = download_root.to_path_buf();
     let file_name = if parts.is_empty() {
@@ -180,7 +216,7 @@ pub fn safe_destination_path(
     };
 
     let initial = target_dir.join(&file_name);
-    if !initial.exists() && !reserved.contains(&initial) {
+    if !is_taken(&initial, reserved) {
         return initial;
     }
 
@@ -200,7 +236,7 @@ pub fn safe_destination_path(
             _ => format!("{stem} ({counter})"),
         };
         let candidate = target_dir.join(candidate_name);
-        if !candidate.exists() && !reserved.contains(&candidate) {
+        if !is_taken(&candidate, reserved) {
             return candidate;
         }
         counter += 1;
@@ -224,6 +260,78 @@ pub fn verify_inside_root(candidate_parent: &Path, download_root: &Path) -> Resu
             "Destination path escaped download directory".into(),
         ))
     }
+}
+
+/// Create `parent` (which must lie under `download_root`) one component at a time,
+/// refusing to traverse any symlink, so a hostile sender cannot create directories
+/// outside the download folder through a pre-existing symlinked subdirectory.
+pub fn create_dirs_inside_root(parent: &Path, download_root: &Path) -> Result<()> {
+    let rel = parent.strip_prefix(download_root).map_err(|_| {
+        QspError::Protocol("Destination path escaped download directory".into())
+    })?;
+    let mut cur = download_root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(c) => cur.push(c),
+            _ => {
+                return Err(QspError::Protocol(
+                    "Destination path escaped download directory".into(),
+                ))
+            }
+        }
+        match std::fs::symlink_metadata(&cur) {
+            Ok(md) if md.file_type().is_symlink() => {
+                return Err(QspError::Protocol(
+                    "Destination path contains a symlink".into(),
+                ))
+            }
+            Ok(md) if md.is_dir() => {}
+            Ok(_) => {
+                return Err(QspError::Protocol(
+                    "Destination path component is not a directory".into(),
+                ))
+            }
+            Err(_) => std::fs::create_dir(&cur)?,
+        }
+    }
+    verify_inside_root(parent, download_root)
+}
+
+/// Move `temp` to `dest` without ever replacing an existing file. If `dest` appeared in the
+/// meantime, picks a new non-colliding name. Returns the final path.
+pub fn commit_no_replace(temp: &Path, dest: &Path, download_root: &Path) -> std::io::Result<PathBuf> {
+    let mut target = dest.to_path_buf();
+    for _ in 0..64 {
+        match std::fs::hard_link(temp, &target) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(temp);
+                return Ok(target);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let rel = target
+                    .strip_prefix(download_root)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| target.file_name().unwrap_or_default().to_string_lossy().into_owned());
+                target = safe_destination_path(&rel, download_root, &HashSet::new());
+            }
+            Err(_) => {
+                // Hard links unsupported on this filesystem: best-effort rename.
+                if target.exists() {
+                    let rel = target
+                        .strip_prefix(download_root)
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    target = safe_destination_path(&rel, download_root, &HashSet::new());
+                }
+                std::fs::rename(temp, &target)?;
+                return Ok(target);
+            }
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not find a free destination name",
+    ))
 }
 
 pub fn cleanup_abandoned_partials(download_root: &Path) {

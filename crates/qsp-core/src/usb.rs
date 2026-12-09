@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::process::Command;
 
 use crate::error::{QspError, Result};
@@ -80,18 +80,35 @@ pub fn find_adb_binary() -> Option<PathBuf> {
     None
 }
 
+const ADB_TIMEOUT: Duration = Duration::from_secs(8);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const PULL_PUSH_TIMEOUT: Duration = Duration::from_secs(60 * 30);
+
+/// Run a command with a hard timeout; the child is killed if it is dropped on timeout.
+async fn output_timeout(cmd: &mut Command, dur: Duration) -> std::io::Result<std::process::Output> {
+    cmd.kill_on_drop(true);
+    match tokio::time::timeout(dur, cmd.output()).await {
+        Ok(r) => r,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "adb command timed out",
+        )),
+    }
+}
+
 pub async fn scan_usb_devices() -> UsbScanResult {
     let adb = find_adb_binary();
     let adb_path = adb.as_ref().map(|p| p.display().to_string());
     let mut devices = Vec::new();
 
     if let Some(adb_bin) = adb {
-        if let Ok(out) = Command::new(&adb_bin)
+        if let Ok(out) = output_timeout(
+            Command::new(&adb_bin)
             .args(["devices", "-l"])
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .await
+            .stderr(Stdio::piped()),
+            ADB_TIMEOUT,
+        ).await
         {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout);
@@ -163,7 +180,11 @@ pub async fn scan_usb_devices() -> UsbScanResult {
     {
         let mtp_devices = probe_macos_android_usb().await;
         for mtp in mtp_devices {
-            if devices.is_empty() {
+            // Skip phones already listed over ADB (same serial or model).
+            let dup = devices
+                .iter()
+                .any(|d| d.serial == mtp.serial || (d.transport == "adb" && d.model == mtp.model));
+            if !dup {
                 devices.push(mtp);
             }
         }
@@ -178,12 +199,13 @@ pub async fn scan_usb_devices() -> UsbScanResult {
 
 #[cfg(target_os = "macos")]
 async fn probe_macos_android_usb() -> Vec<UsbDeviceInfo> {
-    let Ok(out) = Command::new("system_profiler")
+    let Ok(out) = output_timeout(
+        Command::new("system_profiler")
         .args(["SPUSBDataType", "-json"])
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .await
+        .stderr(Stdio::null()),
+        PROBE_TIMEOUT,
+    ).await
     else {
         return Vec::new();
     };
@@ -256,12 +278,13 @@ fn collect_usb_items(val: &serde_json::Value, out: &mut Vec<UsbDeviceInfo>) {
 }
 
 async fn adb_shell_trim(adb: &Path, serial: &str, cmd: &str) -> Option<String> {
-    let out = Command::new(adb)
+    let out = output_timeout(
+        Command::new(adb)
         .args(["-s", serial, "shell", cmd])
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .await
+        .stderr(Stdio::null()),
+        ADB_TIMEOUT,
+    ).await
         .ok()?;
     if !out.status.success() {
         return None;
@@ -291,13 +314,20 @@ pub async fn usb_list_dir(serial: &str, path: &str) -> Result<Vec<UsbEntry>> {
     } else {
         path.trim()
     };
-    let cmd = format!("ls -la {}", shell_escape(clean_path));
-    let out = Command::new(adb)
+    // Trailing slash so symlinked roots like /sdcard list their contents, not the link itself.
+    let list_path = if clean_path.ends_with('/') {
+        clean_path.to_string()
+    } else {
+        format!("{clean_path}/")
+    };
+    let cmd = format!("ls -la {}", shell_escape(&list_path));
+    let out = output_timeout(
+        Command::new(adb)
         .args(["-s", serial, "shell", &cmd])
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await?;
+        .stderr(Stdio::piped()),
+        ADB_TIMEOUT,
+    ).await?;
     if !out.status.success() {
         return Err(QspError::Usb(
             String::from_utf8_lossy(&out.stderr).trim().to_string(),
@@ -352,11 +382,11 @@ fn parse_ls_line(parent: &str, line: &str) -> Option<UsbEntry> {
     let time_tok = tokens[date_idx + 1];
     let time_byte_pos = line.find(time_tok)?;
     let raw_name = line[time_byte_pos + time_tok.len()..].trim();
-    let name = raw_name
-        .split(" -> ")
-        .next()
-        .unwrap_or(raw_name)
-        .to_string();
+    let name = if perms.starts_with('l') {
+        raw_name.split(" -> ").next().unwrap_or(raw_name).to_string()
+    } else {
+        raw_name.to_string()
+    };
     if name == "." || name == ".." || name.is_empty() {
         return None;
     }
@@ -391,12 +421,13 @@ pub async fn usb_pull_files(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "item".into());
         let dest = local_dir.join(&base);
-        let out = Command::new(&adb)
+        let out = output_timeout(
+            Command::new(&adb)
             .args(["-s", serial, "pull", &rp, &dest.display().to_string()])
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .await?;
+            .stderr(Stdio::piped()),
+            PULL_PUSH_TIMEOUT,
+        ).await?;
         if !out.status.success() {
             return Err(QspError::Usb(
                 String::from_utf8_lossy(&out.stderr).trim().to_string(),
@@ -437,12 +468,13 @@ pub async fn usb_push_files(
         if let Ok(m) = std::fs::metadata(&lp) {
             total_bytes += m.len();
         }
-        let out = Command::new(&adb)
+        let out = output_timeout(
+            Command::new(&adb)
             .args(["-s", serial, "push", &lp.display().to_string(), target_dir])
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .await?;
+            .stderr(Stdio::piped()),
+            PULL_PUSH_TIMEOUT,
+        ).await?;
         if !out.status.success() {
             return Err(QspError::Usb(
                 String::from_utf8_lossy(&out.stderr).trim().to_string(),
@@ -464,10 +496,11 @@ pub async fn usb_push_files(
 pub async fn usb_mkdir(serial: &str, path: &str) -> Result<()> {
     let adb = require_adb()?;
     let cmd = format!("mkdir -p {}", shell_escape(path));
-    let out = Command::new(adb)
-        .args(["-s", serial, "shell", &cmd])
-        .output()
-        .await?;
+    let out = output_timeout(
+        Command::new(adb)
+        .args(["-s", serial, "shell", &cmd]),
+        ADB_TIMEOUT,
+    ).await?;
     if !out.status.success() {
         return Err(QspError::Usb(
             String::from_utf8_lossy(&out.stderr).trim().to_string(),
@@ -480,10 +513,11 @@ pub async fn usb_delete(serial: &str, paths: Vec<String>) -> Result<()> {
     let adb = require_adb()?;
     for p in paths {
         let cmd = format!("rm -rf {}", shell_escape(&p));
-        let out = Command::new(&adb)
-            .args(["-s", serial, "shell", &cmd])
-            .output()
-            .await?;
+        let out = output_timeout(
+            Command::new(&adb)
+            .args(["-s", serial, "shell", &cmd]),
+            ADB_TIMEOUT,
+        ).await?;
         if !out.status.success() {
             return Err(QspError::Usb(
                 String::from_utf8_lossy(&out.stderr).trim().to_string(),

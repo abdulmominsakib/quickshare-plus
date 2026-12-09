@@ -47,3 +47,21 @@ pub async fn write_frame<W: AsyncWriteExt + Unpin>(writer: &mut W, payload: &[u8
     writer.write_all(&out).await?;
     Ok(())
 }
+
+/// Encrypt and write one frame atomically with respect to ordering.
+///
+/// Lock order is always `writer` first, then `tx_channel`, and both are held
+/// until the frame is fully written. This guarantees sequence numbers hit the
+/// wire in the order they were assigned, regardless of which task sends.
+pub async fn send_secure<W: AsyncWriteExt + Unpin>(
+    writer: &tokio::sync::Mutex<W>,
+    tx_channel: &tokio::sync::Mutex<crate::crypto::SecureChannel>,
+    frame_bytes: Vec<u8>,
+) -> Result<()> {
+    let mut w = writer.lock().await;
+    let encrypted = {
+        let mut ch = tx_channel.lock().await;
+        ch.encrypt_frame(frame_bytes)?
+    };
+    write_frame(&mut *w, &encrypted).await
+}

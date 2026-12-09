@@ -96,19 +96,19 @@ impl QuickShareQrCode {
     pub fn parse(input: &str) -> Result<Self> {
         let trimmed = input.trim();
         if trimmed.len() >= 512 {
-            return Err(QspError::Protocol("QR code URL is too long".into()));
+            return Err(QspError::Invalid("QR code URL is too long".into()));
         }
         let url = Url::parse(trimmed)
-            .map_err(|_| QspError::Protocol("This is not a valid Quick Share QR URL.".into()))?;
+            .map_err(|_| QspError::Invalid("This is not a valid Quick Share QR URL.".into()))?;
         if url.scheme() != "https" {
-            return Err(QspError::Protocol("This is not a Quick Share QR code.".into()));
+            return Err(QspError::Invalid("This is not a Quick Share QR code.".into()));
         }
         let host = url.host_str().unwrap_or_default();
         if host != "quickshare.google" && host != "www.quickshare.google" {
-            return Err(QspError::Protocol("This is not a Quick Share QR code.".into()));
+            return Err(QspError::Invalid("This is not a Quick Share QR code.".into()));
         }
         if url.path() != "/qrcode" && url.path() != "/qrcode/" {
-            return Err(QspError::Protocol("This is not a Quick Share QR code.".into()));
+            return Err(QspError::Invalid("This is not a Quick Share QR code.".into()));
         }
 
         let mut keys: Vec<String> = Vec::new();
@@ -125,25 +125,25 @@ impl QuickShareQrCode {
             }
         }
         if keys.len() != 1 {
-            return Err(QspError::Protocol("QR code is missing key parameter.".into()));
+            return Err(QspError::Invalid("QR code is missing key parameter.".into()));
         }
         let encoded = &keys[0];
         if encoded.len() != 47 {
-            return Err(QspError::Protocol(
+            return Err(QspError::Invalid(
                 "This Quick Share code is invalid or unsupported.".into(),
             ));
         }
         let data = URL_SAFE_NO_PAD
             .decode(encoded.as_bytes())
-            .map_err(|_| QspError::Protocol("Invalid base64url key in QR code.".into()))?;
+            .map_err(|_| QspError::Invalid("Invalid base64url key in QR code.".into()))?;
         if data.len() != 35 || data[0] != 0 || data[1] != 0 || (data[2] != 2 && data[2] != 3) {
-            return Err(QspError::Protocol(
+            return Err(QspError::Invalid(
                 "This Quick Share code has an unsupported key version.".into(),
             ));
         }
 
         let sender_public_key = VerifyingKey::from_sec1_bytes(&data[2..])
-            .map_err(|_| QspError::Protocol("Invalid ECDSA key in QR code.".into()))?;
+            .map_err(|_| QspError::Invalid("Invalid ECDSA key in QR code.".into()))?;
 
         let auth_key_vec = hkdf_sha256(&[], &data, b"authKey", 16);
         let mut auth_key = [0u8; 16];

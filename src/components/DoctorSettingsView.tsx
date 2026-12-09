@@ -12,7 +12,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { api, writeClipboardText } from "../lib/tauri";
-import { CupertinoSegmented, CupertinoSwitch } from "./CupertinoControls";
+import { CupertinoSegmented, CupertinoSwitch, SoundPreview } from "./CupertinoControls";
 import type {
   AppearanceMode,
   AppSettings,
@@ -208,6 +208,18 @@ export function DoctorSettingsView({
                 checked={settings.notificationsEnabled}
                 onChange={(v) => onSaveSettings({ ...settings, notificationsEnabled: v })}
               />
+            </div>
+            <div className="border-t border-[var(--border-hairline)] pt-3.5 space-y-2.5">
+              <ToggleRow
+                title="Play Sounds"
+                subtitle="Play a sound for incoming requests, completed transfers, failures and copied text"
+                checked={settings.soundEnabled}
+                onChange={(v) => onSaveSettings({ ...settings, soundEnabled: v })}
+              />
+              <div className="flex items-center gap-2.5 flex-wrap">
+                <span className="text-[12px] text-[var(--text-secondary)]">Preview</span>
+                <SoundPreview onError={(m) => onNotify(m, true)} />
+              </div>
             </div>
           </div>
 

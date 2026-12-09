@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use tokio::sync::broadcast;
 use tracing::{debug, warn};
@@ -12,11 +13,18 @@ use crate::error::{QspError, Result};
 use crate::qr::QuickShareQrSender;
 use crate::types::{DeviceType, QspEvent, RemoteDeviceInfo};
 
+/// How long a peer that vanished from mDNS stays reachable for sends/consent lookups.
+/// mDNS flaps (TTL expiry, Wi-Fi power save) are common on phones.
+const PEER_GRACE: Duration = Duration::from_secs(60);
+
+type RecentMap = Arc<RwLock<HashMap<String, (RemoteDeviceInfo, Instant)>>>;
+
 pub struct MdnsService {
     daemon: ServiceDaemon,
     self_endpoint_id: String,
     registered_fullname: RwLock<Option<String>>,
     peers: Arc<RwLock<HashMap<String, RemoteDeviceInfo>>>,
+    recent_gone: RecentMap,
     qr_sender: Arc<RwLock<Option<Arc<QuickShareQrSender>>>>,
     _browse_task: tokio::task::JoinHandle<()>,
 }
@@ -27,19 +35,21 @@ impl MdnsService {
         event_tx: broadcast::Sender<QspEvent>,
     ) -> Result<Self> {
         let daemon = ServiceDaemon::new()
-            .map_err(|e| QspError::Protocol(format!("Failed to start mDNS daemon: {e}")))?;
+            .map_err(|e| QspError::Invalid(format!("Could not start device discovery: {e}")))?;
 
         let self_id_str = String::from_utf8_lossy(&self_endpoint_id).into_owned();
         let peers: Arc<RwLock<HashMap<String, RemoteDeviceInfo>>> =
             Arc::new(RwLock::new(HashMap::new()));
+        let recent_gone: RecentMap = Arc::new(RwLock::new(HashMap::new()));
         let qr_sender: Arc<RwLock<Option<Arc<QuickShareQrSender>>>> =
             Arc::new(RwLock::new(None));
 
         let receiver = daemon
             .browse(MDNS_SERVICE_TYPE)
-            .map_err(|e| QspError::Protocol(format!("Failed to browse mDNS: {e}")))?;
+            .map_err(|e| QspError::Invalid(format!("Could not start device discovery: {e}")))?;
 
         let peers_clone = Arc::clone(&peers);
+        let gone_clone = Arc::clone(&recent_gone);
         let qr_clone = Arc::clone(&qr_sender);
         let self_id_clone = self_id_str.clone();
 
@@ -116,6 +126,9 @@ impl MdnsService {
                             qr_paired,
                             fingerprint: None,
                         };
+                        if let Ok(mut g) = gone_clone.write() {
+                            g.remove(&ep_id);
+                        }
                         if let Ok(mut map) = peers_clone.write() {
                             map.insert(ep_id, device.clone());
                         }
@@ -128,7 +141,11 @@ impl MdnsService {
                             .write()
                             .ok()
                             .and_then(|mut m| m.remove(&ep_id));
-                        if removed.is_some() {
+                        if let Some(dev) = &removed {
+                            if let Ok(mut g) = gone_clone.write() {
+                                g.retain(|_, (_, at)| at.elapsed() < PEER_GRACE);
+                                g.insert(ep_id.clone(), (dev.clone(), Instant::now()));
+                            }
                             let _ = event_tx.send(QspEvent::DeviceLost { id: ep_id });
                         }
                     }
@@ -144,6 +161,7 @@ impl MdnsService {
             self_endpoint_id: self_id_str,
             registered_fullname: RwLock::new(None),
             peers,
+            recent_gone,
             qr_sender,
             _browse_task: browse_task,
         })
@@ -180,8 +198,8 @@ impl MdnsService {
         let local_ips: Vec<IpAddr> = local_ip_address::list_afinet_netifas()
             .unwrap_or_default()
             .into_iter()
+            .filter(|(iface, ip)| is_advertisable_addr(iface, ip))
             .map(|(_, ip)| ip)
-            .filter(|ip| !ip.is_loopback())
             .collect();
 
         let properties = [("n", txt_n.as_str())];
@@ -193,13 +211,13 @@ impl MdnsService {
             port,
             &properties[..],
         )
-        .map_err(|e| QspError::Protocol(format!("Invalid mDNS service info: {e}")))?
+        .map_err(|e| QspError::Invalid(format!("Could not advertise this device: {e}")))?
         .enable_addr_auto();
 
         let fullname = service_info.get_fullname().to_string();
         self.daemon
             .register(service_info)
-            .map_err(|e| QspError::Protocol(format!("Failed to register mDNS service: {e}")))?;
+            .map_err(|e| QspError::Invalid(format!("Could not advertise this device: {e}")))?;
 
         if let Ok(mut g) = self.registered_fullname.write() {
             *g = Some(fullname);
@@ -227,8 +245,16 @@ impl MdnsService {
             .unwrap_or_default()
     }
 
+    /// Look up a peer, also accepting one that vanished from mDNS within the grace period.
     pub fn get_peer(&self, id: &str) -> Option<RemoteDeviceInfo> {
-        self.peers.read().ok().and_then(|m| m.get(id).cloned())
+        if let Some(p) = self.peers.read().ok().and_then(|m| m.get(id).cloned()) {
+            return Some(p);
+        }
+        self.recent_gone.read().ok().and_then(|g| {
+            g.get(id)
+                .filter(|(_, at)| at.elapsed() < PEER_GRACE)
+                .map(|(d, _)| d.clone())
+        })
     }
 
     pub fn is_advertising(&self) -> bool {
@@ -246,4 +272,21 @@ impl MdnsService {
         self.stop_advertising();
         let _ = self.daemon.shutdown();
     }
+}
+
+/// Only advertise addresses a LAN peer can actually reach: no loopback, link-local,
+/// or virtual/tunnel interfaces (VPN, AirDrop awdl, bridges, docker).
+fn is_advertisable_addr(iface: &str, ip: &IpAddr) -> bool {
+    if ip.is_loopback() {
+        return false;
+    }
+    let link_local = match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_unicast_link_local(),
+    };
+    if link_local {
+        return false;
+    }
+    const SKIP_PREFIXES: [&str; 6] = ["utun", "awdl", "llw", "bridge", "docker", "veth"];
+    !SKIP_PREFIXES.iter().any(|p| iface.starts_with(p))
 }

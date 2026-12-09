@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Copy, ExternalLink, X } from "lucide-react";
 import { ActivityView } from "./components/ActivityView";
 import { CupertinoProgressRing, CupertinoSpinner } from "./components/CupertinoControls";
@@ -15,6 +15,7 @@ import {
   api,
   isTauri,
   listenBackendToast,
+  listenAttention,
   listenDragDrop,
   listenEvents,
   listenOutboundStarted,
@@ -45,6 +46,10 @@ interface ToastItem {
   autoCopied?: boolean;
 }
 
+function isCancelMessage(msg: string): boolean {
+  return /cancel/i.test(msg);
+}
+
 type PreviewMenuBarMode = "idle" | "scanning" | "transferring" | "incoming";
 
 export function App() {
@@ -72,6 +77,7 @@ export function App() {
     autoAcceptTrusted: true,
     autoAcceptQr: true,
     notificationsEnabled: true,
+    soundEnabled: true,
     appearance: "system",
     favoriteDeviceIds: [],
     autoCopyClipboard: "trusted_only",
@@ -103,6 +109,22 @@ export function App() {
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [prefillText, setPrefillText] = useState<{ text: string; nonce: number } | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [completedNonce, setCompletedNonce] = useState<number | null>(null);
+  const [attention, setAttention] = useState<{ transferId: string; nonce: number } | null>(null);
+
+  // Latest-value refs so async handlers never act on stale snapshots.
+  const settingsRef = useRef(settings);
+  const stagedRef = useRef<StagedSelectionInfo | null>(null);
+  stagedRef.current = stagedSelection;
+  const activeOutboundRef = useRef<{ transferId: string } | null>(null);
+  activeOutboundRef.current = activeOutbound;
+  // Transfer ids that already finished/failed (guards the invoke-vs-event race).
+  const finishedIdsRef = useRef<Set<string>>(new Set());
+  const markFinished = (id: string) => {
+    const set = finishedIdsRef.current;
+    set.add(id);
+    if (set.size > 64) set.delete(set.values().next().value as string);
+  };
 
   const notify = useCallback(
     (
@@ -129,15 +151,29 @@ export function App() {
             : "light"
           : settings.appearance;
       document.documentElement.dataset.theme = resolved;
+      try {
+        localStorage.setItem("qsp:appearance", settings.appearance);
+      } catch {
+        /* storage unavailable */
+      }
     };
     apply();
     mq.addEventListener("change", apply);
+    if (isTauri()) {
+      // Keep native vibrancy in step with a forced Light/Dark choice.
+      import("@tauri-apps/api/window")
+        .then(({ getCurrentWindow }) =>
+          getCurrentWindow().setTheme(settings.appearance === "system" ? null : settings.appearance)
+        )
+        .catch(() => {});
+    }
     return () => mq.removeEventListener("change", apply);
   }, [settings.appearance]);
 
   const loadInitial = useCallback(async () => {
     try {
       const snap = await api.getAppState();
+      settingsRef.current = snap.settings;
       setSettings(snap.settings);
       setListenPort(snap.listenPort);
       setTrustedDevices(snap.trustedDevices);
@@ -156,6 +192,7 @@ export function App() {
   }, [loadInitial]);
 
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     listenEvents((ev) => {
       switch (ev.type) {
@@ -174,7 +211,11 @@ export function App() {
           setDevices((prev) => prev.filter((d) => d.id !== ev.id));
           break;
         case "incoming_request":
-          setIncomingRequests((prev) => [...prev, ev.request]);
+          setIncomingRequests((prev) =>
+            prev.some((r) => r.transferId === ev.request.transferId)
+              ? prev
+              : [...prev, ev.request]
+          );
           setActiveTab("receive");
           break;
         case "outbound_connected":
@@ -200,6 +241,7 @@ export function App() {
           }
           break;
         case "transfer_completed":
+          setCompletedNonce(Date.now());
           if (ev.completed.direction === "inbound") {
             setIncomingRequests((prev) =>
               prev.filter((r) => r.transferId !== ev.completed.transferId)
@@ -228,8 +270,13 @@ export function App() {
               );
             }
           } else {
-            setActiveOutbound(null);
-            setStagedSelection(null);
+            const doneId = ev.completed.transferId;
+            markFinished(doneId);
+            if (activeOutboundRef.current?.transferId === doneId) {
+              activeOutboundRef.current = null;
+              setActiveOutbound(null);
+              setStagedSelection(null);
+            }
             notify(
               `Sent ${formatBytes(ev.completed.totalBytes)} (${formatSpeed(
                 ev.completed.averageBps
@@ -247,9 +294,13 @@ export function App() {
               return next;
             });
           } else {
-            setActiveOutbound(null);
+            markFinished(ev.transfer_id);
+            if (activeOutboundRef.current?.transferId === ev.transfer_id) {
+              activeOutboundRef.current = null;
+            }
+            setActiveOutbound((prev) => (prev && prev.transferId === ev.transfer_id ? null : prev));
           }
-          notify(ev.error, true);
+          notify(ev.error, !isCancelMessage(ev.error));
           break;
         case "status_changed":
           setListenPort(ev.listen_port);
@@ -257,9 +308,13 @@ export function App() {
           break;
       }
     }).then((fn) => {
-      unlisten = fn;
+      if (disposed) fn();
+      else unlisten = fn;
     });
-    return () => unlisten?.();
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, [notify]);
 
   useEffect(() => {
@@ -271,7 +326,19 @@ export function App() {
         else cleanups.push(fn);
       });
     };
-    reg(listenSettingsUpdated((next) => setSettings(next)));
+    reg(
+      listenSettingsUpdated((next) => {
+        settingsRef.current = next;
+        setSettings(next);
+      })
+    );
+    reg(
+      listenAttention((payload) => {
+        if (payload.kind !== "incoming") return;
+        setActiveTab("receive");
+        setAttention({ transferId: payload.transferId, nonce: Date.now() });
+      })
+    );
     reg(
       listenPrefillText((payload) => {
         setPrefillText({ text: payload.text, nonce: Date.now() });
@@ -285,6 +352,7 @@ export function App() {
     );
     reg(
       listenOutboundStarted((payload) => {
+        if (finishedIdsRef.current.has(payload.transferId)) return;
         setActiveOutbound((prev) =>
           prev && prev.transferId === payload.transferId
             ? prev
@@ -311,7 +379,7 @@ export function App() {
     async (newPaths: string[]) => {
       if (newPaths.length === 0) return;
       try {
-        const merged = Array.from(new Set([...(stagedSelection?.paths ?? []), ...newPaths]));
+        const merged = Array.from(new Set([...(stagedRef.current?.paths ?? []), ...newPaths]));
         const info = await api.inspectSelection(merged);
         setStagedSelection(info);
         setActiveTab("send");
@@ -319,19 +387,27 @@ export function App() {
         notify(String(err), true);
       }
     },
-    [stagedSelection, notify]
+    [notify]
   );
 
+  const stagePathsRef = useRef(stagePaths);
+  stagePathsRef.current = stagePaths;
+
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     listenDragDrop(
-      (paths) => stagePaths(paths),
+      (paths) => stagePathsRef.current(paths),
       (hover) => setIsDraggingFiles(hover)
     ).then((fn) => {
-      unlisten = fn;
+      if (disposed) fn();
+      else unlisten = fn;
     });
-    return () => unlisten?.();
-  }, [stagePaths]);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
 
   const handleChangeVisibility = async (mode: VisibilityMode) => {
     try {
@@ -342,13 +418,44 @@ export function App() {
     }
   };
 
+  // Saves are patch-based and serialized so quick successive changes never
+  // overwrite each other with a stale snapshot.
+  const saveChainRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingSavesRef = useRef(0);
+  const lastSavedRef = useRef<AppSettings | null>(null);
   const handleSaveSettings = async (next: AppSettings) => {
-    try {
-      const saved = await api.updateSettings(next);
-      setSettings(saved);
-    } catch (err) {
-      notify(String(err), true);
+    const base = settings; // snapshot the caller built `next` from
+    const patch: Partial<AppSettings> = {};
+    for (const key of Object.keys(next) as Array<keyof AppSettings>) {
+      if (JSON.stringify(next[key]) !== JSON.stringify(base[key])) {
+        (patch as Record<string, unknown>)[key] = next[key];
+      }
     }
+    if (Object.keys(patch).length === 0) return;
+    if (!lastSavedRef.current) lastSavedRef.current = settingsRef.current;
+    const optimistic = { ...settingsRef.current, ...patch };
+    settingsRef.current = optimistic;
+    setSettings(optimistic);
+    pendingSavesRef.current += 1;
+    saveChainRef.current = saveChainRef.current.then(async () => {
+      try {
+        const saved = await api.updateSettings(settingsRef.current);
+        lastSavedRef.current = saved;
+        if (pendingSavesRef.current === 1) {
+          settingsRef.current = saved;
+          setSettings(saved);
+        }
+      } catch (err) {
+        notify(String(err), true);
+        if (pendingSavesRef.current === 1 && lastSavedRef.current) {
+          settingsRef.current = lastSavedRef.current;
+          setSettings(lastSavedRef.current);
+        }
+      } finally {
+        pendingSavesRef.current -= 1;
+      }
+    });
+    return saveChainRef.current;
   };
 
   const handleRefreshDevices = async () => {
@@ -395,11 +502,12 @@ export function App() {
     const dev = devices.find((d) => d.id === deviceId);
     try {
       const tid = await api.startSendFiles(deviceId, stagedSelection.paths);
-      setActiveOutbound({
-        transferId: tid,
-        deviceName: dev?.name ?? "Device",
-        speedHistory: [],
-      });
+      if (finishedIdsRef.current.has(tid)) return;
+      setActiveOutbound((prev) =>
+        prev && prev.transferId === tid
+          ? prev
+          : { transferId: tid, deviceName: dev?.name ?? "Device", speedHistory: [] }
+      );
     } catch (err) {
       notify(String(err), true);
     }
@@ -409,11 +517,12 @@ export function App() {
     const dev = devices.find((d) => d.id === deviceId);
     try {
       const tid = await api.startSendText(deviceId, content, kind);
-      setActiveOutbound({
-        transferId: tid,
-        deviceName: dev?.name ?? "Device",
-        speedHistory: [],
-      });
+      if (finishedIdsRef.current.has(tid)) return;
+      setActiveOutbound((prev) =>
+        prev && prev.transferId === tid
+          ? prev
+          : { transferId: tid, deviceName: dev?.name ?? "Device", speedHistory: [] }
+      );
     } catch (err) {
       notify(String(err), true);
     }
@@ -425,6 +534,7 @@ export function App() {
         const res = await api.quickSendClipboard(deviceId);
         if (res.status === "sent" && res.transferId) {
           const tid = res.transferId;
+          if (finishedIdsRef.current.has(tid)) return;
           setActiveOutbound((prev) =>
             prev && prev.transferId === tid
               ? prev
@@ -459,8 +569,12 @@ export function App() {
   };
 
   const handleOpenSendQr = async () => {
-    const session = await api.generateSendQr();
-    setSendQr(session);
+    try {
+      const session = await api.generateSendQr();
+      setSendQr(session);
+    } catch (err) {
+      notify(String(err), true);
+    }
   };
 
   const handleCloseSendQr = async () => {
@@ -470,7 +584,7 @@ export function App() {
 
   const handleOpenFullWindow = async () => {
     if (isTauri()) {
-      await api.openFullWindow();
+      await api.openFullWindow().catch((err) => notify(String(err), true));
     } else {
       setPreviewShell("window");
     }
@@ -524,6 +638,44 @@ export function App() {
         }
       : activeOutbound;
 
+  const handleRemoveTrusted = async (fp: string) => {
+    try {
+      setTrustedDevices(await api.removeTrustedDevice(fp));
+    } catch (err) {
+      notify(String(err), true);
+    }
+  };
+  const handlePickFiles = async () => {
+    try {
+      await stagePaths(await api.pickFiles());
+    } catch (err) {
+      notify(String(err), true);
+    }
+  };
+  const handlePickFolders = async () => {
+    try {
+      await stagePaths(await api.pickFolders());
+    } catch (err) {
+      notify(String(err), true);
+    }
+  };
+  const handleClearReceiveQr = async () => {
+    try {
+      await api.clearReceiveQr();
+      setPairedQr(null);
+    } catch (err) {
+      notify(String(err), true);
+    }
+  };
+  const handleClearHistory = async () => {
+    try {
+      await api.clearHistory();
+      setHistory([]);
+    } catch (err) {
+      notify(String(err), true);
+    }
+  };
+
   const popoverNode = (
     <MenuBarPopover
       settings={settings}
@@ -541,20 +693,11 @@ export function App() {
       isScanningDevices={isScanningDevices || (!isTauri() && previewBarState === "scanning")}
       onChangeVisibility={handleChangeVisibility}
       onSaveSettings={handleSaveSettings}
-      onRemoveTrusted={async (fp) => {
-        const next = await api.removeTrustedDevice(fp);
-        setTrustedDevices(next);
-      }}
+      onRemoveTrusted={handleRemoveTrusted}
       onRespondConsent={handleRespondConsent}
       onRefreshDevices={handleRefreshDevices}
-      onPickFiles={async () => {
-        const p = await api.pickFiles();
-        await stagePaths(p);
-      }}
-      onPickFolders={async () => {
-        const p = await api.pickFolders();
-        await stagePaths(p);
-      }}
+      onPickFiles={handlePickFiles}
+      onPickFolders={handlePickFolders}
       onClearStaged={() => setStagedSelection(null)}
       onSendFiles={handleSendFiles}
       onSendText={handleSendText}
@@ -563,15 +706,11 @@ export function App() {
       onToggleFavorite={handleToggleFavorite}
       onOpenSendQr={handleOpenSendQr}
       onOpenReceiveQr={() => setReceiveQrModal(true)}
-      onClearReceiveQr={async () => {
-        await api.clearReceiveQr();
-        setPairedQr(null);
-      }}
-      onClearHistory={async () => {
-        await api.clearHistory();
-        setHistory([]);
-      }}
+      onClearReceiveQr={handleClearReceiveQr}
+      onClearHistory={handleClearHistory}
       onOpenFullWindow={handleOpenFullWindow}
+      attention={attention}
+      completedNonce={completedNonce}
       onNotify={notify}
     />
   );
@@ -588,7 +727,7 @@ export function App() {
         deviceName={settings.deviceName}
       />
 
-      <main className="flex-1 min-w-0 h-full overflow-hidden">
+      <main key={activeTab} className="cu-tab-view flex-1 min-w-0 h-full overflow-hidden">
         {activeTab === "receive" && (
           <ReceiveView
             deviceName={settings.deviceName}
@@ -599,12 +738,10 @@ export function App() {
             incomingRequests={incomingRequests}
             activeInboundProgress={inboundProgress}
             onRespondConsent={handleRespondConsent}
+            attention={attention}
             pairedQr={pairedQr}
             onOpenReceiveQr={() => setReceiveQrModal(true)}
-            onClearReceiveQr={async () => {
-              await api.clearReceiveQr();
-              setPairedQr(null);
-            }}
+            onClearReceiveQr={handleClearReceiveQr}
             onOpenDownloads={() =>
               api.revealInFinder(settings.downloadDir).catch((e) => notify(String(e), true))
             }
@@ -619,14 +756,8 @@ export function App() {
             onRefreshDevices={handleRefreshDevices}
             stagedSelection={stagedSelection}
             prefillText={prefillText}
-            onPickFiles={async () => {
-              const p = await api.pickFiles();
-              await stagePaths(p);
-            }}
-            onPickFolders={async () => {
-              const p = await api.pickFolders();
-              await stagePaths(p);
-            }}
+            onPickFiles={handlePickFiles}
+            onPickFolders={handlePickFolders}
             onClearStaged={() => setStagedSelection(null)}
             onSendFiles={handleSendFiles}
             onSendText={handleSendText}
@@ -649,10 +780,7 @@ export function App() {
         {activeTab === "activity" && (
           <ActivityView
             history={history}
-            onClearHistory={async () => {
-              await api.clearHistory();
-              setHistory([]);
-            }}
+            onClearHistory={handleClearHistory}
             onNotify={notify}
           />
         )}
@@ -662,10 +790,7 @@ export function App() {
             settings={settings}
             trustedDevices={trustedDevices}
             onSaveSettings={handleSaveSettings}
-            onRemoveTrusted={async (fp) => {
-              const next = await api.removeTrustedDevice(fp);
-              setTrustedDevices(next);
-            }}
+            onRemoveTrusted={handleRemoveTrusted}
             onNotify={notify}
           />
         )}

@@ -74,6 +74,8 @@ pub struct QuickShareManager {
     consent_registry: Arc<Mutex<HashMap<String, InboundConsentHandle>>>,
     outbound_cancels: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
     accept_task: tokio::task::JoinHandle<()>,
+    /// Serializes read-state + advertise/stop so concurrent callers cannot interleave.
+    adv_lock: std::sync::Mutex<()>,
 }
 
 impl QuickShareManager {
@@ -159,6 +161,7 @@ impl QuickShareManager {
             consent_registry,
             outbound_cancels,
             accept_task,
+            adv_lock: std::sync::Mutex::new(()),
         })
     }
 
@@ -192,8 +195,17 @@ impl QuickShareManager {
 
     pub fn set_download_dir(&self, dir: PathBuf) -> Result<()> {
         std::fs::create_dir_all(&dir)?;
-        cleanup_abandoned_partials(&dir);
-        self.state.write().unwrap().config.download_dir = dir;
+        let changed = {
+            let mut g = self.state.write().unwrap();
+            let changed = g.config.download_dir != dir;
+            g.config.download_dir = dir.clone();
+            changed
+        };
+        // Only sweep a newly selected folder, and off the caller's thread. Re-selecting the
+        // current folder must never delete in-flight .part files.
+        if changed {
+            std::thread::spawn(move || cleanup_abandoned_partials(&dir));
+        }
         Ok(())
     }
 
@@ -218,6 +230,7 @@ impl QuickShareManager {
     }
 
     pub fn refresh_advertising(&self) -> Result<()> {
+        let _adv_guard = self.adv_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (vis, name, qr_token) = {
             let g = self.state.read().unwrap();
             (
@@ -277,13 +290,14 @@ impl QuickShareManager {
     }
 
     pub async fn respond_consent(&self, transfer_id: &str, accepted: bool) -> Result<()> {
-        let handle = self
-            .consent_registry
-            .lock()
-            .await
-            .remove(transfer_id)
-            .ok_or_else(|| QspError::Protocol("Transfer request is no longer active.".into()))?;
-        let _ = handle.tx.send(accepted);
+        // The transfer may already have ended (sender canceled, consent timed out); that is
+        // not an error for the user.
+        match self.consent_registry.lock().await.remove(transfer_id) {
+            Some(handle) => {
+                let _ = handle.tx.send(accepted);
+            }
+            None => info!("respond_consent: transfer {transfer_id} is already gone"),
+        }
         Ok(())
     }
 
@@ -291,7 +305,10 @@ impl QuickShareManager {
         let target = self
             .mdns
             .get_peer(device_id)
-            .ok_or_else(|| QspError::Protocol("Target device is no longer reachable.".into()))?;
+            .ok_or_else(|| {
+                warn!("send_files: peer {device_id} not in discovery cache (or grace period expired)");
+                QspError::DeviceUnavailable
+            })?;
         self.send_files_to_device(target, paths).await
     }
 
@@ -302,7 +319,7 @@ impl QuickShareManager {
     ) -> Result<String> {
         let summary = tokio::task::spawn_blocking(move || expand_selection(&paths))
             .await
-            .map_err(|e| QspError::Protocol(format!("File scan failed: {e}")))??;
+            .map_err(|e| QspError::Invalid(format!("Could not read the selected files: {e}")))??;
         self.spawn_outbound(target, OutboundPayload::Files(summary.files))
             .await
     }
@@ -316,7 +333,10 @@ impl QuickShareManager {
         let target = self
             .mdns
             .get_peer(device_id)
-            .ok_or_else(|| QspError::Protocol("Target device is no longer reachable.".into()))?;
+            .ok_or_else(|| {
+                warn!("send_text: peer {device_id} not in discovery cache (or grace period expired)");
+                QspError::DeviceUnavailable
+            })?;
         self.send_text_to_device(target, content, kind).await
     }
 
@@ -327,7 +347,7 @@ impl QuickShareManager {
         kind: TextKind,
     ) -> Result<String> {
         if content.is_empty() {
-            return Err(QspError::Protocol("Cannot send empty text.".into()));
+            return Err(QspError::Invalid("There is no text to send.".into()));
         }
         let title = if kind == TextKind::Url {
             url::Url::parse(&content)

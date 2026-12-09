@@ -1,7 +1,7 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64};
-use std::sync::RwLock;
+use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use chrono::Utc;
 use qsp_core::{
@@ -34,16 +34,92 @@ fn default_true() -> bool {
     true
 }
 
+/// Poison-tolerant lock helpers: a panic elsewhere must not take down every later command.
+pub trait RwLockExt<T> {
+    fn read_safe(&self) -> RwLockReadGuard<'_, T>;
+    fn write_safe(&self) -> RwLockWriteGuard<'_, T>;
+}
+
+impl<T> RwLockExt<T> for RwLock<T> {
+    fn read_safe(&self) -> RwLockReadGuard<'_, T> {
+        self.read().unwrap_or_else(|e| e.into_inner())
+    }
+    fn write_safe(&self) -> RwLockWriteGuard<'_, T> {
+        self.write().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+pub trait MutexExt<T> {
+    fn lock_safe(&self) -> MutexGuard<'_, T>;
+}
+
+impl<T> MutexExt<T> for Mutex<T> {
+    fn lock_safe(&self) -> MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferFlow {
+    #[default]
+    Sending,
+    Receiving,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TrayActivityState {
     Idle,
     Paused,
-    Discovering { label: String },
-    PendingIncoming { count: usize },
-    Transferring { percent: u8, label: String },
-    UsbBusy { label: String },
-    Flash { label: String },
+    Discovering {
+        label: String,
+    },
+    PendingIncoming {
+        count: usize,
+    },
+    Transferring {
+        percent: u8,
+        label: String,
+        #[serde(default)]
+        direction: TransferFlow,
+    },
+    UsbBusy {
+        label: String,
+    },
+    Flash {
+        label: String,
+        #[serde(default = "default_true")]
+        ok: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct FlashInfo {
+    pub gen: u64,
+    pub ok: bool,
+    pub label: String,
+}
+
+/// Source of truth for everything that drives the menu bar icon. The visible
+/// `TrayActivityState` is always derived from this (see `AppState::recompute_tray`).
+#[derive(Debug, Default)]
+pub struct Activity {
+    pub pending: HashSet<String>,
+    pub active: HashMap<String, (TransferFlow, u8)>,
+    pub last_active: Option<String>,
+    pub busy: Option<TrayActivityState>,
+    pub flash: Option<FlashInfo>,
+    pub flash_gen: u64,
+}
+
+/// Physical-pixel rectangle of the tray icon, remembered from the last tray event.
+#[derive(Debug, Clone, Copy)]
+pub struct TrayRect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +141,8 @@ pub struct AppSettings {
     pub clipboard_shortcut_enabled: bool,
     #[serde(default)]
     pub last_text_target_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub sound_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -83,6 +161,7 @@ impl Default for AppSettings {
             skip_sensitive_clipboard: true,
             clipboard_shortcut_enabled: true,
             last_text_target_id: None,
+            sound_enabled: true,
         }
     }
 }
@@ -152,12 +231,50 @@ pub struct AppState {
     pub settings: RwLock<AppSettings>,
     pub trusted_devices: RwLock<Vec<TrustedDevice>>,
     pub history: RwLock<Vec<HistoryEntry>>,
+    /// Derived, published tray state (read by the tray animation task).
     pub tray_state: RwLock<TrayActivityState>,
-    pub tray_flash_gen: AtomicU64,
+    pub activity: Mutex<Activity>,
+    pub tray_notify: tokio::sync::Notify,
     pub suppress_popover_blur: AtomicBool,
+    /// Epoch millis of the last time the popover was hidden because it lost focus.
+    pub last_blur_hide_ms: AtomicU64,
+    pub tray_rect: Mutex<Option<TrayRect>>,
+    /// Outbound transfers started via the quick-clipboard flow (for the "copied" sound).
+    pub quick_clip_ids: Mutex<HashSet<String>>,
+    persist_lock: Mutex<()>,
 }
 
 impl AppState {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        data_dir: PathBuf,
+        manager: QuickShareManager,
+        settings: AppSettings,
+        trusted: Vec<TrustedDevice>,
+        history: Vec<HistoryEntry>,
+    ) -> Self {
+        let initial = if settings.visibility == VisibilityMode::Paused {
+            TrayActivityState::Paused
+        } else {
+            TrayActivityState::Idle
+        };
+        Self {
+            data_dir,
+            manager,
+            settings: RwLock::new(settings),
+            trusted_devices: RwLock::new(trusted),
+            history: RwLock::new(history),
+            tray_state: RwLock::new(initial),
+            activity: Mutex::new(Activity::default()),
+            tray_notify: tokio::sync::Notify::new(),
+            suppress_popover_blur: AtomicBool::new(false),
+            last_blur_hide_ms: AtomicU64::new(0),
+            tray_rect: Mutex::new(None),
+            quick_clip_ids: Mutex::new(HashSet::new()),
+            persist_lock: Mutex::new(()),
+        }
+    }
+
     pub fn load_persisted(data_dir: &std::path::Path) -> (AppSettings, Vec<TrustedDevice>, Vec<HistoryEntry>) {
         let _ = std::fs::create_dir_all(data_dir);
         let settings = read_json::<AppSettings>(&data_dir.join("settings.json")).unwrap_or_default();
@@ -167,67 +284,174 @@ impl AppState {
     }
 
     pub fn save_settings(&self) {
-        let s = self.settings.read().unwrap().clone();
-        let _ = write_json(&self.data_dir.join("settings.json"), &s);
+        let s = self.settings.read_safe().clone();
+        let _g = self.persist_lock.lock_safe();
+        if let Err(e) = write_json(&self.data_dir.join("settings.json"), &s) {
+            tracing::warn!("Failed to save settings: {e}");
+        }
     }
 
     pub fn save_trusted(&self) {
-        let t = self.trusted_devices.read().unwrap().clone();
-        let _ = write_json(&self.data_dir.join("trusted_devices.json"), &t);
+        let _g = self.persist_lock.lock_safe();
+        let t = self.trusted_devices.read_safe().clone();
+        if let Err(e) = write_json(&self.data_dir.join("trusted_devices.json"), &t) {
+            tracing::warn!("Failed to save trusted devices: {e}");
+        }
     }
 
     pub fn save_history(&self) {
-        let h = self.history.read().unwrap().clone();
-        let _ = write_json(&self.data_dir.join("history.json"), &h);
+        // Snapshot inside the persist lock so concurrent saves always end with the newest data.
+        let _g = self.persist_lock.lock_safe();
+        let h = self.history.read_safe().clone();
+        if let Err(e) = write_json(&self.data_dir.join("history.json"), &h) {
+            tracing::warn!("Failed to save history: {e}");
+        }
+    }
+
+    /// Insert into the in-memory history only (caller persists, e.g. off the event task).
+    pub fn push_history_mem(&self, entry: HistoryEntry) {
+        let mut h = self.history.write_safe();
+        h.insert(0, entry);
+        if h.len() > 500 {
+            h.truncate(500);
+        }
     }
 
     pub fn push_history(&self, entry: HistoryEntry) {
-        {
-            let mut h = self.history.write().unwrap();
-            h.insert(0, entry);
-            if h.len() > 500 {
-                h.truncate(500);
-            }
-        }
+        self.push_history_mem(entry);
         self.save_history();
     }
 
+    pub fn is_paused(&self) -> bool {
+        self.settings.read_safe().visibility == VisibilityMode::Paused
+    }
+
+    pub fn sound_enabled(&self) -> bool {
+        self.settings.read_safe().sound_enabled
+    }
+
+    pub fn has_pending_incoming(&self) -> bool {
+        !self.activity.lock_safe().pending.is_empty()
+    }
+
+    /// Mutate the activity model and republish the derived tray state.
+    pub fn update_activity<R>(&self, f: impl FnOnce(&mut Activity) -> R) -> R {
+        let paused = self.is_paused();
+        let mut a = self.activity.lock_safe();
+        let r = f(&mut a);
+        let next = derive_tray_state(&a, paused);
+        drop(a);
+        let changed = {
+            let mut cur = self.tray_state.write_safe();
+            if *cur != next {
+                *cur = next;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.tray_notify.notify_one();
+        }
+        r
+    }
+
+    pub fn recompute_tray(&self) {
+        self.update_activity(|_| ());
+    }
+
+    /// Legacy "set the tray state" entry point used by commands. `Idle`/`Paused` clear any
+    /// transient busy label (they never clobber pending or active transfers); `Discovering`
+    /// and `UsbBusy` set a transient busy label. Other variants are derived, so ignored.
     pub fn set_tray_state(&self, next: TrayActivityState) {
-        *self.tray_state.write().unwrap() = next;
+        self.update_activity(|a| match next {
+            TrayActivityState::Idle | TrayActivityState::Paused => a.busy = None,
+            TrayActivityState::Discovering { .. } | TrayActivityState::UsbBusy { .. } => {
+                a.busy = Some(next)
+            }
+            _ => {}
+        });
     }
 
     pub fn sync_trust_to_manager(&self) {
         let fps: HashSet<String> = self
             .trusted_devices
-            .read()
-            .unwrap()
+            .read_safe()
             .iter()
             .map(|d| d.fingerprint.clone())
             .collect();
-        let s = self.settings.read().unwrap();
+        let s = self.settings.read_safe();
         self.manager
             .set_trust_policy(fps, s.auto_accept_trusted, s.auto_accept_qr);
     }
 
     pub fn snapshot(&self) -> AppStateSnapshot {
         AppStateSnapshot {
-            settings: self.settings.read().unwrap().clone(),
+            settings: self.settings.read_safe().clone(),
             listen_port: self.manager.listen_port(),
             endpoint_id: self.manager.endpoint_id_str(),
-            trusted_devices: self.trusted_devices.read().unwrap().clone(),
-            history: self.history.read().unwrap().clone(),
+            trusted_devices: self.trusted_devices.read_safe().clone(),
+            history: self.history.read_safe().clone(),
         }
+    }
+}
+
+pub fn derive_tray_state(a: &Activity, paused: bool) -> TrayActivityState {
+    if !a.pending.is_empty() {
+        return TrayActivityState::PendingIncoming { count: a.pending.len() };
+    }
+    let current = a
+        .last_active
+        .as_ref()
+        .and_then(|id| a.active.get(id))
+        .or_else(|| a.active.values().next());
+    if let Some(&(direction, percent)) = current {
+        return TrayActivityState::Transferring {
+            percent,
+            label: format!("{percent}%"),
+            direction,
+        };
+    }
+    if let Some(busy) = &a.busy {
+        return busy.clone();
+    }
+    if let Some(f) = &a.flash {
+        return TrayActivityState::Flash {
+            label: f.label.clone(),
+            ok: f.ok,
+        };
+    }
+    if paused {
+        TrayActivityState::Paused
+    } else {
+        TrayActivityState::Idle
     }
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Option<T> {
     let bytes = std::fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    match serde_json::from_slice(&bytes) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            // Keep the unreadable file around instead of silently overwriting it later.
+            tracing::warn!("{} is corrupt ({e}); backing it up", path.display());
+            let _ = std::fs::rename(path, path.with_extension("json.corrupt"));
+            None
+        }
+    }
 }
 
+/// Atomic write: temp file in the same directory, fsync, then rename over the target.
 fn write_json<T: Serialize>(path: &std::path::Path, val: &T) -> std::io::Result<()> {
+    use std::io::Write;
     let json = serde_json::to_vec_pretty(val)?;
-    std::fs::write(path, json)
+    let tmp = path.with_extension("json.tmp");
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&json)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
 }
 
 #[cfg(test)]
@@ -251,5 +475,6 @@ mod tests {
         assert!(parsed.skip_sensitive_clipboard);
         assert!(parsed.clipboard_shortcut_enabled);
         assert_eq!(parsed.last_text_target_id, None);
+        assert!(parsed.sound_enabled);
     }
 }
