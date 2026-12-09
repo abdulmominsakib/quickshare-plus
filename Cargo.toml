@@ -1,0 +1,23 @@
+[workspace]
+members = [
+    "crates/qsp-core",
+    "src-tauri",
+]
+resolver = "2"
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+authors = ["QuickShare+ Contributors"]
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+strip = "none"
+
+[profile.release.build-override]
+opt-level = 0
+strip = "none"

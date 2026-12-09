@@ -1,0 +1,201 @@
+export type DeviceType = "unknown" | "phone" | "tablet" | "laptop";
+export type VisibilityMode = "everyone" | "trusted_only" | "paused";
+export type AppearanceMode = "system" | "light" | "dark";
+export type TextKind = "plain" | "url" | "address" | "phone_number";
+export type TransferDirection = "inbound" | "outbound";
+
+export type TrayActivityState =
+  | { kind: "idle" }
+  | { kind: "paused" }
+  | { kind: "discovering"; label: string }
+  | { kind: "pending_incoming"; count: number }
+  | { kind: "transferring"; percent: number; label: string }
+  | { kind: "usb_busy"; label: string };
+
+export interface RemoteDeviceInfo {
+  id: string;
+  name: string;
+  deviceType: DeviceType;
+  addresses: string[];
+  port: number;
+  qrPaired: boolean;
+  fingerprint?: string | null;
+}
+
+export interface IncomingFileMeta {
+  name: string;
+  size: number;
+  mimeType: string;
+  destinationPath?: string | null;
+}
+
+export interface IncomingTextMeta {
+  kind: TextKind;
+  title: string;
+  size: number;
+}
+
+export interface TransferRequest {
+  transferId: string;
+  device: RemoteDeviceInfo;
+  pinCode: string;
+  files: IncomingFileMeta[];
+  text?: IncomingTextMeta | null;
+  totalBytes: number;
+  peerFingerprint: string;
+  qrVerified: boolean;
+  trusted: boolean;
+}
+
+export interface TransferProgress {
+  transferId: string;
+  direction: TransferDirection;
+  bytesTransferred: number;
+  totalBytes: number;
+  instantBps: number;
+  averageBps: number;
+  etaSeconds?: number | null;
+  currentFile?: string | null;
+  completedFiles: number;
+  totalFiles: number;
+}
+
+export interface CompletedTransfer {
+  transferId: string;
+  direction: TransferDirection;
+  deviceName: string;
+  deviceType: DeviceType;
+  savedPaths: string[];
+  textContent?: string | null;
+  textKind?: TextKind | null;
+  totalBytes: number;
+  averageBps: number;
+  durationMs: number;
+  peerFingerprint: string;
+}
+
+export interface TrustedDevice {
+  fingerprint: string;
+  name: string;
+  deviceType: DeviceType;
+  addedAt: string;
+}
+
+export interface HistoryEntry {
+  id: string;
+  direction: "inbound" | "outbound" | "usb";
+  deviceName: string;
+  deviceType: DeviceType;
+  fileNames: string[];
+  savedPaths: string[];
+  textContent?: string | null;
+  textKind?: TextKind | null;
+  totalBytes: number;
+  averageBps: number;
+  durationMs: number;
+  peerFingerprint?: string | null;
+  timestamp: string;
+}
+
+export interface AppSettings {
+  deviceName: string;
+  downloadDir: string;
+  visibility: VisibilityMode;
+  autoAcceptTrusted: boolean;
+  autoAcceptQr: boolean;
+  notificationsEnabled: boolean;
+  appearance: AppearanceMode;
+  favoriteDeviceIds: string[];
+}
+
+export interface AppStateSnapshot {
+  settings: AppSettings;
+  listenPort: number;
+  endpointId: string;
+  trustedDevices: TrustedDevice[];
+  history: HistoryEntry[];
+}
+
+export interface StagedSelectionInfo {
+  paths: string[];
+  fileCount: number;
+  totalBytes: number;
+  skippedSymlinks: number;
+  skippedUnreadable: number;
+}
+
+export interface SendQrSession {
+  qrUrl: string;
+  advertisingTokenHex: string;
+}
+
+export interface QrPairingResult {
+  url: string;
+  advertisingTokenHex: string;
+  peerFingerprint: string;
+}
+
+export interface DoctorCheck {
+  id: string;
+  label: string;
+  status: "ok" | "warn" | "error";
+  detail: string;
+}
+
+export interface DoctorReport {
+  checkedAt: string;
+  deviceName: string;
+  endpointId: string;
+  listenPort: number;
+  visibility: VisibilityMode;
+  mdnsActive: boolean;
+  localIps: string[];
+  downloadDir: string;
+  freeDiskBytes?: number | null;
+  adbAvailable: boolean;
+  adbPath?: string | null;
+  checks: DoctorCheck[];
+}
+
+export interface UsbDeviceInfo {
+  serial: string;
+  model: string;
+  state: string;
+  transport: string;
+  androidVersion?: string | null;
+  batteryLevel?: number | null;
+  totalBytes?: number | null;
+  freeBytes?: number | null;
+}
+
+export interface UsbScanResult {
+  adbAvailable: boolean;
+  adbPath?: string | null;
+  devices: UsbDeviceInfo[];
+}
+
+export interface UsbEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+  size: number;
+  modified: string;
+}
+
+export interface UsbTransferResult {
+  filesTransferred: number;
+  totalBytes: number;
+  durationMs: number;
+  averageBps: number;
+}
+
+export type QspEvent =
+  | { type: "device_found"; device: RemoteDeviceInfo }
+  | { type: "device_lost"; id: string }
+  | { type: "incoming_request"; request: TransferRequest }
+  | { type: "outbound_connected"; transfer_id: string; pin_code: string; peer_fingerprint: string }
+  | { type: "transfer_accepted"; transfer_id: string; direction: TransferDirection }
+  | { type: "transfer_progress"; progress: TransferProgress }
+  | { type: "transfer_completed"; completed: CompletedTransfer }
+  | { type: "transfer_failed"; transfer_id: string; direction: TransferDirection; error: string }
+  | { type: "status_changed"; visibility: VisibilityMode; mdns_active: boolean; listen_port: number };

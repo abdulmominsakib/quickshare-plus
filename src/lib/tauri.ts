@@ -1,0 +1,273 @@
+import type {
+  AppSettings,
+  AppStateSnapshot,
+  DeviceType,
+  DoctorReport,
+  HistoryEntry,
+  QrPairingResult,
+  QspEvent,
+  RemoteDeviceInfo,
+  SendQrSession,
+  StagedSelectionInfo,
+  TextKind,
+  TrayActivityState,
+  TrustedDevice,
+  UsbEntry,
+  UsbScanResult,
+  UsbTransferResult,
+  VisibilityMode,
+} from "../types";
+
+export const isTauri = (): boolean =>
+  typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (!isTauri()) {
+    return mockInvoke<T>(cmd, args);
+  }
+  const { invoke: tauriInvoke } = await import("@tauri-apps/api/core");
+  return tauriInvoke<T>(cmd, args);
+}
+
+export async function listenEvents(cb: (ev: QspEvent) => void): Promise<() => void> {
+  if (!isTauri()) {
+    return () => {};
+  }
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<QspEvent>("qsp:event", (event) => {
+    cb(event.payload);
+  });
+  return unlisten;
+}
+
+export async function listenDragDrop(
+  onDrop: (paths: string[]) => void,
+  onHover: (hovering: boolean) => void
+): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const { getCurrentWebview } = await import("@tauri-apps/api/webview");
+  const unlisten = await getCurrentWebview().onDragDropEvent((event) => {
+    if (event.payload.type === "over" || event.payload.type === "enter") {
+      onHover(true);
+    } else if (event.payload.type === "leave") {
+      onHover(false);
+    } else if (event.payload.type === "drop") {
+      onHover(false);
+      onDrop(event.payload.paths);
+    }
+  });
+  return unlisten;
+}
+
+export async function readClipboardText(): Promise<string> {
+  if (!isTauri()) {
+    try {
+      return await navigator.clipboard.readText();
+    } catch {
+      return "";
+    }
+  }
+  const { readText } = await import("@tauri-apps/plugin-clipboard-manager");
+  return (await readText()) ?? "";
+}
+
+export async function writeClipboardText(text: string): Promise<void> {
+  if (!isTauri()) {
+    await navigator.clipboard?.writeText(text);
+    return;
+  }
+  const { writeText } = await import("@tauri-apps/plugin-clipboard-manager");
+  await writeText(text);
+}
+
+export const api = {
+  getAppState: () => invoke<AppStateSnapshot>("get_app_state"),
+  setTrayActivity: (activity: TrayActivityState) =>
+    invoke<void>("set_tray_activity", { activity }),
+  openFullWindow: () => invoke<void>("open_full_window"),
+  hidePopover: () => invoke<void>("hide_popover"),
+  updateSettings: (settings: AppSettings) =>
+    invoke<AppSettings>("update_settings", { settings }),
+  setVisibility: (visibility: VisibilityMode) =>
+    invoke<void>("set_visibility", { visibility }),
+  listDiscoveredDevices: () => invoke<RemoteDeviceInfo[]>("list_discovered_devices"),
+  refreshDiscovery: () => invoke<RemoteDeviceInfo[]>("refresh_discovery"),
+  inspectSelection: (paths: string[]) =>
+    invoke<StagedSelectionInfo>("inspect_selection", { paths }),
+  startSendFiles: (deviceId: string, paths: string[]) =>
+    invoke<string>("start_send_files", { deviceId, paths }),
+  startSendText: (deviceId: string, content: string, kind: TextKind) =>
+    invoke<string>("start_send_text", { deviceId, content, kind }),
+  cancelTransfer: (transferId: string) =>
+    invoke<void>("cancel_transfer", { transferId }),
+  respondIncomingTransfer: (
+    transferId: string,
+    accepted: boolean,
+    trustPeer?: { fingerprint: string; name: string; deviceType: DeviceType }
+  ) => invoke<void>("respond_incoming_transfer", { transferId, accepted, trustPeer }),
+  generateSendQr: () => invoke<SendQrSession>("generate_send_qr"),
+  clearSendQr: () => invoke<void>("clear_send_qr"),
+  pairReceiveQr: (url: string) => invoke<QrPairingResult>("pair_receive_qr", { url }),
+  clearReceiveQr: () => invoke<void>("clear_receive_qr"),
+  listTrustedDevices: () => invoke<TrustedDevice[]>("list_trusted_devices"),
+  removeTrustedDevice: (fingerprint: string) =>
+    invoke<TrustedDevice[]>("remove_trusted_device", { fingerprint }),
+  getHistory: () => invoke<HistoryEntry[]>("get_history"),
+  clearHistory: () => invoke<void>("clear_history"),
+  revealInFinder: (path: string) => invoke<void>("reveal_in_finder", { path }),
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
+  runConnectionDoctor: () => invoke<DoctorReport>("run_connection_doctor"),
+  usbScanDevices: () => invoke<UsbScanResult>("usb_scan_devices"),
+  usbListDir: (serial: string, path: string) =>
+    invoke<UsbEntry[]>("usb_list_dir", { serial, path }),
+  usbPullFiles: (serial: string, deviceName: string, remotePaths: string[]) =>
+    invoke<UsbTransferResult>("usb_pull_files", { serial, deviceName, remotePaths }),
+  usbPushFiles: (
+    serial: string,
+    deviceName: string,
+    localPaths: string[],
+    remoteDir: string
+  ) => invoke<UsbTransferResult>("usb_push_files", { serial, deviceName, localPaths, remoteDir }),
+  usbMkdir: (serial: string, path: string) => invoke<void>("usb_mkdir", { serial, path }),
+  usbDelete: (serial: string, paths: string[]) => invoke<void>("usb_delete", { serial, paths }),
+  pickFiles: () => invoke<string[]>("pick_files"),
+  pickFolders: () => invoke<string[]>("pick_folders"),
+  pickDownloadDir: () => invoke<string | null>("pick_download_dir"),
+};
+
+// Browser preview fallback
+const mockSettings: AppSettings = {
+  deviceName: "Sakib's MacBook Pro",
+  downloadDir: "/Users/sakib/Downloads/QuickShare+",
+  visibility: "everyone",
+  autoAcceptTrusted: true,
+  autoAcceptQr: true,
+  notificationsEnabled: true,
+  appearance: "system",
+  favoriteDeviceIds: ["pix9"],
+};
+
+const mockDevices: RemoteDeviceInfo[] = [
+  {
+    id: "pix9",
+    name: "Pixel 9 Pro",
+    deviceType: "phone",
+    addresses: ["192.168.1.42:51842"],
+    port: 51842,
+    qrPaired: false,
+  },
+  {
+    id: "tab9",
+    name: "Galaxy Tab S9",
+    deviceType: "tablet",
+    addresses: ["192.168.1.78:49210"],
+    port: 49210,
+    qrPaired: true,
+  },
+];
+
+const mockHistory: HistoryEntry[] = [
+  {
+    id: "h1",
+    direction: "inbound",
+    deviceName: "Pixel 9 Pro",
+    deviceType: "phone",
+    fileNames: ["IMG_2026_48MP.dng", "PXL_20261208.mp4"],
+    savedPaths: ["/Users/sakib/Downloads/QuickShare+/IMG_2026_48MP.dng"],
+    totalBytes: 184 * 1024 * 1024,
+    averageBps: 74 * 1024 * 1024,
+    durationMs: 2480,
+    timestamp: new Date(Date.now() - 420_000).toISOString(),
+  },
+  {
+    id: "h2",
+    direction: "outbound",
+    deviceName: "Galaxy Tab S9",
+    deviceType: "tablet",
+    fileNames: ["Design_Specs_v4.pdf"],
+    savedPaths: ["/Users/sakib/Documents/Design_Specs_v4.pdf"],
+    totalBytes: 28 * 1024 * 1024,
+    averageBps: 62 * 1024 * 1024,
+    durationMs: 450,
+    timestamp: new Date(Date.now() - 3_600_000).toISOString(),
+  },
+];
+
+function mockInvoke<T>(cmd: string, args?: Record<string, unknown>): T {
+  switch (cmd) {
+    case "get_app_state":
+      return {
+        settings: mockSettings,
+        listenPort: 54321,
+        endpointId: "Q7xP",
+        trustedDevices: [
+          {
+            fingerprint: "qr:a1b2c3d4e5f67890",
+            name: "Pixel 9 Pro",
+            deviceType: "phone",
+            addedAt: new Date(Date.now() - 86_400_000).toISOString(),
+          },
+        ],
+        history: mockHistory,
+      } as T;
+    case "list_discovered_devices":
+    case "refresh_discovery":
+      return mockDevices as T;
+    case "generate_send_qr":
+      return {
+        qrUrl: "https://quickshare.google/qrcode#key=AAB4K9fP1s2L3m4N5o6P7q8R9s0T1u2V3w4X5y6Z7a8B9c0",
+        advertisingTokenHex: "0f1e2d3c4b5a6978",
+      } as T;
+    case "run_connection_doctor":
+      return {
+        checkedAt: new Date().toISOString(),
+        deviceName: mockSettings.deviceName,
+        endpointId: "Q7xP",
+        listenPort: 54321,
+        visibility: "everyone",
+        mdnsActive: true,
+        localIps: ["en0: 192.168.1.15"],
+        downloadDir: mockSettings.downloadDir,
+        freeDiskBytes: 420 * 1024 * 1024 * 1024,
+        adbAvailable: true,
+        adbPath: "/opt/homebrew/bin/adb",
+        checks: [
+          { id: "network", label: "Local Network Interfaces", status: "ok", detail: "1 active interface(s) ready" },
+          { id: "tcp", label: "Quick Share TCP Listener", status: "ok", detail: "Listening on 0.0.0.0:54321" },
+          { id: "mdns", label: "mDNS Service Discovery", status: "ok", detail: "Advertising _FC9F5ED42C8A._tcp.local." },
+          { id: "storage", label: "Download Folder & Disk Space", status: "ok", detail: "420.00 GB free" },
+          { id: "usb", label: "Android USB / ADB Bridge", status: "ok", detail: "ADB ready at /opt/homebrew/bin/adb" },
+        ],
+      } as T;
+    case "usb_scan_devices":
+      return {
+        adbAvailable: true,
+        adbPath: "/opt/homebrew/bin/adb",
+        devices: [
+          {
+            serial: "38121FDH3000AB",
+            model: "Pixel 9 Pro",
+            state: "device",
+            transport: "adb",
+            androidVersion: "16",
+            batteryLevel: 88,
+            totalBytes: 256 * 1024 * 1024 * 1024,
+            freeBytes: 142 * 1024 * 1024 * 1024,
+          },
+        ],
+      } as T;
+    case "usb_list_dir":
+      return [
+        { name: "DCIM", path: "/sdcard/DCIM", isDir: true, size: 4096, modified: "2026-12-08 18:20" },
+        { name: "Download", path: "/sdcard/Download", isDir: true, size: 4096, modified: "2026-12-08 21:05" },
+        { name: "Documents", path: "/sdcard/Documents", isDir: true, size: 4096, modified: "2026-12-07 11:40" },
+        { name: "Notes.pdf", path: "/sdcard/Notes.pdf", isDir: false, size: 4_820_110, modified: "2026-12-08 14:10" },
+      ] as T;
+    case "update_settings":
+      return (args?.settings ?? mockSettings) as T;
+    case "get_history":
+      return mockHistory as T;
+    default:
+      return undefined as T;
+  }
+}

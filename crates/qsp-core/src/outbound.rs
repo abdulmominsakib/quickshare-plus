@@ -1,0 +1,938 @@
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use prost::Message;
+use rand::rngs::OsRng;
+use rand::RngCore;
+use tokio::fs::File;
+use tokio::io::AsyncReadExt;
+use tokio::net::TcpStream;
+use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
+use tokio::time::{interval, timeout};
+use tracing::debug;
+
+use crate::crypto::{SecureChannel, Ukey2ClientHandshake};
+use crate::endpoint::EndpointInfo;
+use crate::error::{CancellationReason, QspError, Result};
+use crate::framing::{
+    configure_turbo_socket, read_frame, write_frame, FILE_CHUNK_SIZE, SANE_FRAME_LENGTH,
+};
+use crate::inbound::{
+    build_ack_safe_disconnect, build_keepalive_frame, rand_id, send_bytes_payload,
+    send_disconnection,
+};
+use crate::proto::offline::{
+    connection_request_frame::Medium,
+    connection_response_frame::ResponseStatus,
+    offline_frame::Version as OfflineVersion,
+    os_info::OsType,
+    payload_transfer_frame::{
+        payload_chunk::Flags as ChunkFlags, payload_header::PayloadType, PacketType, PayloadChunk,
+        PayloadHeader,
+    },
+    v1_frame::FrameType as OfflineFrameType,
+    ConnectionRequestFrame, ConnectionResponseFrame, OfflineFrame, OsInfo, PayloadTransferFrame,
+    V1Frame,
+};
+use crate::proto::sharing_nearby::{
+    connection_response_frame::Status as SharingStatus,
+    file_metadata::Type as ProtoFileType,
+    frame::Version as SharingVersion,
+    introduction_frame::SharingUseCase,
+    text_metadata::Type as ProtoTextType,
+    v1_frame::FrameType as SharingFrameType,
+    FileMetadata as ProtoFileMetadata, Frame as SharingFrame, IntroductionFrame,
+    PairedKeyEncryptionFrame, PairedKeyResultFrame, TextMetadata as ProtoTextMetadata,
+    V1Frame as SharingV1Frame,
+};
+use crate::qr::QuickShareQrSender;
+use crate::safety::{sanitize_outbound_name, StagedFile};
+use crate::types::{
+    CompletedTransfer, DeviceType, QspEvent, RemoteDeviceInfo, TextKind, TransferDirection,
+    TransferProgress,
+};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const CONSENT_TIMEOUT: Duration = Duration::from_secs(65);
+const ACK_TIMEOUT: Duration = Duration::from_secs(30);
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone)]
+pub enum OutboundPayload {
+    Files(Vec<StagedFile>),
+    Text {
+        content: String,
+        kind: TextKind,
+        title: String,
+    },
+}
+
+enum OutboundReadEvent {
+    Sharing(Box<SharingFrame>),
+    PayloadAck(i64),
+    SafeDisconnectAck,
+    Closed,
+    Error(QspError),
+}
+
+enum FileChunkMsg {
+    Data {
+        payload_id: i64,
+        file_name: String,
+        total_size: i64,
+        offset: i64,
+        index: i32,
+        bytes: Vec<u8>,
+        is_last: bool,
+    },
+    Error(QspError),
+}
+
+pub async fn connect_any(addresses: &[SocketAddr]) -> Result<TcpStream> {
+    let mut last_err = None;
+    for addr in addresses {
+        match timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(e)) => last_err = Some(e),
+            Err(_) => {
+                last_err = Some(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Connection timed out",
+                ))
+            }
+        }
+    }
+    Err(QspError::Io(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotConnected, "No reachable address")
+    })))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_outbound_session(
+    transfer_id: String,
+    local_device_name: String,
+    local_endpoint_id: String,
+    target_device: RemoteDeviceInfo,
+    payload: OutboundPayload,
+    qr_sender: Option<Arc<QuickShareQrSender>>,
+    event_tx: broadcast::Sender<QspEvent>,
+    mut cancel_rx: oneshot::Receiver<()>,
+) -> Result<()> {
+    let stream = connect_any(&target_device.addresses).await?;
+    configure_turbo_socket(&stream);
+    let (mut reader, writer_raw) = stream.into_split();
+    let writer = Arc::new(Mutex::new(writer_raw));
+
+    // 1. Send ConnectionRequest
+    let ep_info = EndpointInfo::new(&local_device_name, DeviceType::Laptop, None);
+    let conn_req = OfflineFrame {
+        version: Some(OfflineVersion::V1 as i32),
+        v1: Some(V1Frame {
+            r#type: Some(OfflineFrameType::ConnectionRequest as i32),
+            connection_request: Some(ConnectionRequestFrame {
+                endpoint_id: Some(local_endpoint_id),
+                endpoint_name: Some(local_device_name.as_bytes().to_vec()),
+                mediums: vec![Medium::WifiLan as i32],
+                endpoint_info: Some(ep_info.serialize()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    {
+        let mut w = writer.lock().await;
+        write_frame(&mut *w, &conn_req.encode_to_vec()).await?;
+    }
+
+    // 2. UKEY2 ClientInit -> ServerInit -> ClientFinish
+    let hs = Ukey2ClientHandshake::start();
+    {
+        let mut w = writer.lock().await;
+        write_frame(&mut *w, &hs.client_init_raw).await?;
+    }
+
+    let server_init_raw = timeout(HANDSHAKE_TIMEOUT, read_frame(&mut reader))
+        .await
+        .map_err(|_| QspError::Canceled(CancellationReason::TimedOut))??;
+    let keys = hs.finish(&server_init_raw)?;
+
+    {
+        let mut w = writer.lock().await;
+        write_frame(&mut *w, &hs.client_finish_raw).await?;
+
+        #[allow(deprecated)]
+        let conn_resp = OfflineFrame {
+            version: Some(OfflineVersion::V1 as i32),
+            v1: Some(V1Frame {
+                r#type: Some(OfflineFrameType::ConnectionResponse as i32),
+                connection_response: Some(ConnectionResponseFrame {
+                    status: Some(0),
+                    handshake_data: None,
+                    response: Some(ResponseStatus::Accept as i32),
+                    os_info: Some(OsInfo {
+                        r#type: Some(OsType::Apple as i32),
+                    }),
+                    multiplex_socket_bitmask: None,
+                    nearby_connections_version: None,
+                    safe_to_disconnect_version: Some(6),
+                    location_hint: None,
+                    keep_alive_timeout_millis: None,
+                }),
+                ..Default::default()
+            }),
+        };
+        write_frame(&mut *w, &conn_resp.encode_to_vec()).await?;
+    }
+
+    let _ = event_tx.send(QspEvent::OutboundConnected {
+        transfer_id: transfer_id.clone(),
+        pin_code: keys.pin_code.clone(),
+        peer_fingerprint: keys.peer_fingerprint.clone(),
+    });
+
+    // 3. Wait for peer ConnectionResponse (plaintext)
+    let peer_resp_raw = timeout(HANDSHAKE_TIMEOUT, read_frame(&mut reader))
+        .await
+        .map_err(|_| QspError::Canceled(CancellationReason::TimedOut))??;
+    let peer_resp = OfflineFrame::decode(peer_resp_raw.as_slice())?;
+    let accepted = peer_resp
+        .v1
+        .as_ref()
+        .and_then(|v| v.connection_response.as_ref())
+        .and_then(|cr| cr.response)
+        == Some(ResponseStatus::Accept as i32);
+    if !accepted {
+        return Err(QspError::Protocol(
+            "Connection rejected by recipient".into(),
+        ));
+    }
+
+    // Encrypted channel active
+    let mut rx_channel = SecureChannel::new(&keys);
+    let tx_channel = Arc::new(Mutex::new(SecureChannel::new(&keys)));
+
+    let send_encrypted = {
+        let writer = Arc::clone(&writer);
+        let tx_channel = Arc::clone(&tx_channel);
+        move |frame: OfflineFrame| {
+            let writer = Arc::clone(&writer);
+            let tx_channel = Arc::clone(&tx_channel);
+            async move {
+                let encrypted = {
+                    let mut ch = tx_channel.lock().await;
+                    ch.encrypt_frame(frame.encode_to_vec())?
+                };
+                let mut w = writer.lock().await;
+                write_frame(&mut *w, &encrypted).await
+            }
+        }
+    };
+
+    // Keep-Alive task
+    let keepalive_writer = Arc::clone(&writer);
+    let keepalive_tx = Arc::clone(&tx_channel);
+    let keepalive_task = tokio::spawn(async move {
+        let mut ticker = interval(KEEP_ALIVE_INTERVAL);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let ka = build_keepalive_frame(false);
+            let encrypted = {
+                let mut ch = keepalive_tx.lock().await;
+                match ch.encrypt_frame(ka.encode_to_vec()) {
+                    Ok(b) => b,
+                    Err(_) => break,
+                }
+            };
+            let mut w = keepalive_writer.lock().await;
+            if write_frame(&mut *w, &encrypted).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // Background encrypted reader loop so we receive ACKs, Cancel, KeepAlive concurrently with sending
+    let (rx_ev_tx, mut rx_ev_rx) = mpsc::channel::<OutboundReadEvent>(64);
+    let ack_writer = Arc::clone(&writer);
+    let ack_tx = Arc::clone(&tx_channel);
+    let reader_task = tokio::spawn(async move {
+        let mut payload_bufs: HashMap<i64, (i64, Vec<u8>)> = HashMap::new();
+        loop {
+            let raw = match read_frame(&mut reader).await {
+                Ok(r) => r,
+                Err(QspError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    let _ = rx_ev_tx.send(OutboundReadEvent::Closed).await;
+                    break;
+                }
+                Err(e) => {
+                    let _ = rx_ev_tx.send(OutboundReadEvent::Error(e)).await;
+                    break;
+                }
+            };
+            let plain = match rx_channel.decrypt_frame(&raw) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = rx_ev_tx.send(OutboundReadEvent::Error(e)).await;
+                    break;
+                }
+            };
+            let off = match OfflineFrame::decode(plain.as_slice()) {
+                Ok(o) => o,
+                Err(e) => {
+                    let _ = rx_ev_tx.send(OutboundReadEvent::Error(e.into())).await;
+                    break;
+                }
+            };
+            let Some(v1) = off.v1 else {
+                continue;
+            };
+            match OfflineFrameType::try_from(v1.r#type.unwrap_or(0)) {
+                Ok(OfflineFrameType::KeepAlive) => {
+                    if v1.keep_alive.as_ref().and_then(|k| k.ack) != Some(true) {
+                        let ka = build_keepalive_frame(true);
+                        if let Ok(enc) = ack_tx.lock().await.encrypt_frame(ka.encode_to_vec()) {
+                            let mut w = ack_writer.lock().await;
+                            let _ = write_frame(&mut *w, &enc).await;
+                        }
+                    }
+                }
+                Ok(OfflineFrameType::Disconnection) => {
+                    if let Some(d) = &v1.disconnection {
+                        if d.ack_safe_to_disconnect == Some(true) {
+                            let _ = rx_ev_tx.send(OutboundReadEvent::SafeDisconnectAck).await;
+                        } else if d.request_safe_to_disconnect == Some(true) {
+                            let ack = build_ack_safe_disconnect();
+                            if let Ok(enc) = ack_tx.lock().await.encrypt_frame(ack.encode_to_vec())
+                            {
+                                let mut w = ack_writer.lock().await;
+                                let _ = write_frame(&mut *w, &enc).await;
+                            }
+                        }
+                    }
+                    let _ = rx_ev_tx.send(OutboundReadEvent::Closed).await;
+                    break;
+                }
+                Ok(OfflineFrameType::PayloadTransfer) => {
+                    let Some(pt) = v1.payload_transfer else {
+                        continue;
+                    };
+                    if pt.packet_type == Some(PacketType::PayloadAck as i32) {
+                        if let Some(pid) = pt.payload_header.and_then(|h| h.id) {
+                            let _ = rx_ev_tx.send(OutboundReadEvent::PayloadAck(pid)).await;
+                        }
+                        continue;
+                    }
+                    if pt.packet_type == Some(PacketType::Control as i32) {
+                        if let Some(cm) = &pt.control_message {
+                            match cm.event {
+                                Some(3) => {
+                                    if let Some(pid) = pt.payload_header.and_then(|h| h.id) {
+                                        let _ = rx_ev_tx
+                                            .send(OutboundReadEvent::PayloadAck(pid))
+                                            .await;
+                                    }
+                                }
+                                Some(2) => {
+                                    let _ = rx_ev_tx
+                                        .send(OutboundReadEvent::Error(QspError::Canceled(
+                                            CancellationReason::UserCanceled,
+                                        )))
+                                        .await;
+                                    break;
+                                }
+                                Some(1) => {
+                                    let _ = rx_ev_tx
+                                        .send(OutboundReadEvent::Error(QspError::Protocol(
+                                            "Receiver reported a payload error".into(),
+                                        )))
+                                        .await;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        continue;
+                    }
+                    let (Some(header), Some(chunk)) = (pt.payload_header, pt.payload_chunk) else {
+                        continue;
+                    };
+                    let Some(pid) = header.id else {
+                        continue;
+                    };
+                    let hdr_total = header.total_size.unwrap_or(0);
+                    if hdr_total < 0 || (hdr_total as usize) > SANE_FRAME_LENGTH {
+                        continue;
+                    }
+                    let entry = payload_bufs
+                        .entry(pid)
+                        .or_insert_with(|| (hdr_total, Vec::with_capacity(hdr_total as usize)));
+                    if let Some(body) = chunk.body {
+                        entry.1.extend_from_slice(&body);
+                    }
+                    let is_last = (chunk.flags.unwrap_or(0) & (ChunkFlags::LastChunk as i32)) != 0;
+                    if is_last {
+                        let (_, bytes) = payload_bufs.remove(&pid).unwrap();
+                        if let Ok(sf) = SharingFrame::decode(bytes.as_slice()) {
+                            if rx_ev_tx.send(OutboundReadEvent::Sharing(Box::new(sf))).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    debug!("Unhandled offline frame in outbound reader");
+                }
+            }
+        }
+    });
+
+    let res = run_outbound_transfer_body(
+        &transfer_id,
+        &target_device,
+        &payload,
+        qr_sender,
+        &keys.auth_string,
+        &keys.peer_fingerprint,
+        &send_encrypted,
+        &mut rx_ev_rx,
+        &mut cancel_rx,
+        &event_tx,
+    )
+    .await;
+
+    keepalive_task.abort();
+    reader_task.abort();
+
+    if let Err(ref e) = res {
+        let _ = event_tx.send(QspEvent::TransferFailed {
+            transfer_id,
+            direction: TransferDirection::Outbound,
+            error: e.user_message(),
+        });
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_outbound_transfer_body<F, Fut>(
+    transfer_id: &str,
+    target_device: &RemoteDeviceInfo,
+    payload: &OutboundPayload,
+    qr_sender: Option<Arc<QuickShareQrSender>>,
+    auth_string: &[u8; 32],
+    peer_fingerprint: &str,
+    send_encrypted: &F,
+    rx_ev_rx: &mut mpsc::Receiver<OutboundReadEvent>,
+    cancel_rx: &mut oneshot::Receiver<()>,
+    event_tx: &broadcast::Sender<QspEvent>,
+) -> Result<()>
+where
+    F: Fn(OfflineFrame) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    // 4. Send PairedKeyEncryption
+    let mut secret_id_hash = vec![0u8; 6];
+    let mut signed_data = vec![0u8; 72];
+    OsRng.fill_bytes(&mut secret_id_hash);
+    OsRng.fill_bytes(&mut signed_data);
+
+    let qr_sig = qr_sender
+        .as_ref()
+        .map(|s| s.sign_auth_token(auth_string));
+
+    let pke = SharingFrame {
+        version: Some(SharingVersion::V1 as i32),
+        v1: Some(SharingV1Frame {
+            r#type: Some(SharingFrameType::PairedKeyEncryption as i32),
+            paired_key_encryption: Some(PairedKeyEncryptionFrame {
+                signed_data: Some(signed_data),
+                secret_id_hash: Some(secret_id_hash),
+                optional_signed_data: None,
+                qr_code_handshake_data: qr_sig,
+            }),
+            ..Default::default()
+        }),
+    };
+    send_bytes_payload(send_encrypted, pke.encode_to_vec(), rand_id()).await?;
+
+    // Wait for peer PairedKeyEncryption
+    let peer_pke = recv_sharing_or_cancel(rx_ev_rx, cancel_rx, HANDSHAKE_TIMEOUT).await?;
+    if peer_pke.v1.as_ref().and_then(|v| v.r#type)
+        != Some(SharingFrameType::PairedKeyEncryption as i32)
+    {
+        return Err(QspError::Protocol("Expected PairedKeyEncryption".into()));
+    }
+
+    // 5. Send PairedKeyResult(UNABLE) and receive peer PairedKeyResult
+    let pkr = SharingFrame {
+        version: Some(SharingVersion::V1 as i32),
+        v1: Some(SharingV1Frame {
+            r#type: Some(SharingFrameType::PairedKeyResult as i32),
+            paired_key_result: Some(PairedKeyResultFrame {
+                status: Some(3),
+                os_type: None,
+            }),
+            ..Default::default()
+        }),
+    };
+    send_bytes_payload(send_encrypted, pkr.encode_to_vec(), rand_id()).await?;
+
+    let peer_pkr = recv_sharing_or_cancel(rx_ev_rx, cancel_rx, HANDSHAKE_TIMEOUT).await?;
+    if peer_pkr.v1.as_ref().and_then(|v| v.r#type) != Some(SharingFrameType::PairedKeyResult as i32)
+    {
+        return Err(QspError::Protocol("Expected PairedKeyResult".into()));
+    }
+
+    // 6. Send Introduction
+    let mut pending_acks: HashSet<i64> = HashSet::new();
+    let mut scheduled_files: Vec<(i64, StagedFile)> = Vec::new();
+    let mut text_payload_id: Option<i64> = None;
+    let mut total_bytes: u64 = 0;
+
+    let intro = match payload {
+        OutboundPayload::Text {
+            content,
+            kind,
+            title,
+        } => {
+            let pid = rand_id();
+            text_payload_id = Some(pid);
+            total_bytes = content.len() as u64;
+            let proto_kind = match kind {
+                TextKind::Url => ProtoTextType::Url,
+                TextKind::Address => ProtoTextType::Address,
+                TextKind::PhoneNumber => ProtoTextType::PhoneNumber,
+                TextKind::Plain => ProtoTextType::Text,
+            };
+            IntroductionFrame {
+                text_metadata: vec![ProtoTextMetadata {
+                    text_title: Some(title.clone()),
+                    r#type: Some(proto_kind as i32),
+                    payload_id: Some(pid),
+                    size: Some(total_bytes as i64),
+                    id: Some(1),
+                    is_sensitive_text: Some(false),
+                }],
+                start_transfer: Some(true),
+                use_case: Some(SharingUseCase::NearbyShare as i32),
+                ..Default::default()
+            }
+        }
+        OutboundPayload::Files(files) => {
+            let mut metas = Vec::with_capacity(files.len());
+            for (idx, f) in files.iter().enumerate() {
+                let pid = rand_id();
+                pending_acks.insert(pid);
+                scheduled_files.push((pid, f.clone()));
+                total_bytes = total_bytes.saturating_add(f.size);
+                let ftype = classify_file_type(&f.mime_type, &f.path);
+                metas.push(ProtoFileMetadata {
+                    name: Some(f.display_name.clone()),
+                    r#type: Some(ftype as i32),
+                    payload_id: Some(pid),
+                    size: Some(f.size as i64),
+                    mime_type: Some(f.mime_type.clone()),
+                    id: Some((idx + 1) as i64),
+                    parent_folder: None,
+                    attachment_hash: None,
+                    is_sensitive_content: Some(false),
+                });
+            }
+            IntroductionFrame {
+                file_metadata: metas,
+                start_transfer: Some(true),
+                use_case: Some(SharingUseCase::NearbyShare as i32),
+                ..Default::default()
+            }
+        }
+    };
+
+    let intro_frame = SharingFrame {
+        version: Some(SharingVersion::V1 as i32),
+        v1: Some(SharingV1Frame {
+            r#type: Some(SharingFrameType::Introduction as i32),
+            introduction: Some(intro),
+            ..Default::default()
+        }),
+    };
+    send_bytes_payload(send_encrypted, intro_frame.encode_to_vec(), rand_id()).await?;
+
+    // 7. Wait for consent Response
+    let resp = loop {
+        let sf = recv_sharing_or_cancel(rx_ev_rx, cancel_rx, CONSENT_TIMEOUT).await?;
+        let Some(v1) = sf.v1 else { continue };
+        match SharingFrameType::try_from(v1.r#type.unwrap_or(0)) {
+            Ok(SharingFrameType::Cancel) => {
+                return Err(QspError::Canceled(CancellationReason::UserCanceled));
+            }
+            Ok(SharingFrameType::Response) => {
+                break v1
+                    .connection_response
+                    .ok_or(QspError::MissingField("connectionResponse"))?;
+            }
+            _ => {}
+        }
+    };
+
+    match SharingStatus::try_from(resp.status.unwrap_or(0)) {
+        Ok(SharingStatus::Accept) => {}
+        Ok(SharingStatus::NotEnoughSpace) => {
+            let _ = send_disconnection(send_encrypted).await;
+            return Err(QspError::Canceled(CancellationReason::NotEnoughSpace));
+        }
+        Ok(SharingStatus::TimedOut) => {
+            let _ = send_disconnection(send_encrypted).await;
+            return Err(QspError::Canceled(CancellationReason::TimedOut));
+        }
+        Ok(SharingStatus::UnsupportedAttachmentType) => {
+            let _ = send_disconnection(send_encrypted).await;
+            return Err(QspError::Canceled(CancellationReason::UnsupportedType));
+        }
+        _ => {
+            let _ = send_disconnection(send_encrypted).await;
+            return Err(QspError::Canceled(CancellationReason::UserRejected));
+        }
+    }
+
+    let _ = event_tx.send(QspEvent::TransferAccepted {
+        transfer_id: transfer_id.to_string(),
+        direction: TransferDirection::Outbound,
+    });
+
+    let start_time = Instant::now();
+    let mut sent_paths: Vec<PathBuf> = Vec::new();
+    let mut sent_text_content: Option<(String, TextKind)> = None;
+
+    // 8. Stream payload(s)
+    match payload {
+        OutboundPayload::Text { content, kind, .. } => {
+            let pid = text_payload_id.unwrap();
+            send_bytes_payload(send_encrypted, content.as_bytes().to_vec(), pid).await?;
+            sent_text_content = Some((content.clone(), *kind));
+        }
+        OutboundPayload::Files(_) => {
+            let total_files = scheduled_files.len();
+            for (_, f) in &scheduled_files {
+                sent_paths.push(f.path.clone());
+            }
+
+            // Spawn async file reader feeding a bounded 8-slot pipeline channel
+            let (chunk_tx, mut chunk_rx) = mpsc::channel::<FileChunkMsg>(8);
+            let reader_files = scheduled_files;
+            let file_reader_task = tokio::spawn(async move {
+                for (pid, staged) in reader_files {
+                    let short_name = staged
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| staged.display_name.clone());
+                    let file_name = sanitize_outbound_name(&short_name);
+                    let total_size = staged.size as i64;
+                    let mut file = match File::open(&staged.path).await {
+                        Ok(f) => f,
+                        Err(e) => {
+                            let _ = chunk_tx.send(FileChunkMsg::Error(e.into())).await;
+                            return;
+                        }
+                    };
+                    let mut offset: i64 = 0;
+                    let mut index: i32 = 0;
+                    let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+                    loop {
+                        match file.read(&mut buf).await {
+                            Ok(0) => {
+                                // Send final EOF marker chunk (flags = 1)
+                                if chunk_tx
+                                    .send(FileChunkMsg::Data {
+                                        payload_id: pid,
+                                        file_name,
+                                        total_size,
+                                        offset,
+                                        index,
+                                        bytes: Vec::new(),
+                                        is_last: true,
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                break;
+                            }
+                            Ok(n) => {
+                                let data = buf[..n].to_vec();
+                                if chunk_tx
+                                    .send(FileChunkMsg::Data {
+                                        payload_id: pid,
+                                        file_name: file_name.clone(),
+                                        total_size,
+                                        offset,
+                                        index,
+                                        bytes: data,
+                                        is_last: false,
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                offset += n as i64;
+                                index += 1;
+                            }
+                            Err(e) => {
+                                let _ = chunk_tx.send(FileChunkMsg::Error(e.into())).await;
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+
+            let mut total_sent: u64 = 0;
+            let mut bytes_since_tick: u64 = 0;
+            let mut last_tick = start_time;
+            let mut completed_files = 0usize;
+
+            loop {
+                tokio::select! {
+                    _ = &mut *cancel_rx => {
+                        file_reader_task.abort();
+                        let _ = send_cancel_and_disconnect(send_encrypted).await;
+                        return Err(QspError::Canceled(CancellationReason::UserCanceled));
+                    }
+                    ev = rx_ev_rx.recv() => {
+                        match ev {
+                            Some(OutboundReadEvent::PayloadAck(pid)) => {
+                                pending_acks.remove(&pid);
+                            }
+                            Some(OutboundReadEvent::Sharing(sf))
+                                if sf.v1.as_ref().and_then(|v| v.r#type)
+                                    == Some(SharingFrameType::Cancel as i32) =>
+                            {
+                                file_reader_task.abort();
+                                let _ = send_disconnection(send_encrypted).await;
+                                return Err(QspError::Canceled(CancellationReason::UserCanceled));
+                            }
+                            Some(OutboundReadEvent::Error(e)) => {
+                                file_reader_task.abort();
+                                return Err(e);
+                            }
+                            Some(OutboundReadEvent::Closed) | None => {
+                                file_reader_task.abort();
+                                return Err(QspError::Protocol("Connection closed during transfer".into()));
+                            }
+                            _ => {}
+                        }
+                    }
+                    msg = chunk_rx.recv() => {
+                        match msg {
+                            None => break,
+                            Some(FileChunkMsg::Error(e)) => return Err(e),
+                            Some(FileChunkMsg::Data {
+                                payload_id,
+                                file_name,
+                                total_size,
+                                offset,
+                                index,
+                                bytes,
+                                is_last,
+                            }) => {
+                                let len = bytes.len() as u64;
+                                let frame = OfflineFrame {
+                                    version: Some(OfflineVersion::V1 as i32),
+                                    v1: Some(V1Frame {
+                                        r#type: Some(OfflineFrameType::PayloadTransfer as i32),
+                                        payload_transfer: Some(PayloadTransferFrame {
+                                            packet_type: Some(PacketType::Data as i32),
+                                            payload_header: Some(PayloadHeader {
+                                                id: Some(payload_id),
+                                                r#type: Some(PayloadType::File as i32),
+                                                total_size: Some(total_size),
+                                                is_sensitive: Some(false),
+                                                file_name: Some(file_name.clone()),
+                                                ..Default::default()
+                                            }),
+                                            payload_chunk: Some(PayloadChunk {
+                                                flags: Some(if is_last { ChunkFlags::LastChunk as i32 } else { 0 }),
+                                                offset: Some(offset),
+                                                body: if bytes.is_empty() { None } else { Some(bytes) },
+                                                index: Some(index),
+                                            }),
+                                            control_message: None,
+                                        }),
+                                        ..Default::default()
+                                    }),
+                                };
+                                send_encrypted(frame).await?;
+                                total_sent += len;
+                                bytes_since_tick += len;
+                                if is_last {
+                                    completed_files += 1;
+                                }
+
+                                let now = Instant::now();
+                                if now.duration_since(last_tick) >= Duration::from_millis(100) || is_last {
+                                    let dt = now.duration_since(last_tick).as_secs_f64().max(0.001);
+                                    let total_dt = now.duration_since(start_time).as_secs_f64().max(0.001);
+                                    let instant_bps = (bytes_since_tick as f64 / dt) as u64;
+                                    let avg_bps = (total_sent as f64 / total_dt) as u64;
+                                    let eta = if avg_bps > 0 && total_bytes > total_sent {
+                                        Some((total_bytes - total_sent) / avg_bps)
+                                    } else {
+                                        None
+                                    };
+                                    last_tick = now;
+                                    bytes_since_tick = 0;
+                                    let _ = event_tx.send(QspEvent::TransferProgress {
+                                        progress: TransferProgress {
+                                            transfer_id: transfer_id.to_string(),
+                                            direction: TransferDirection::Outbound,
+                                            bytes_transferred: total_sent,
+                                            total_bytes,
+                                            instant_bps,
+                                            average_bps: avg_bps,
+                                            eta_seconds: eta,
+                                            current_file: Some(file_name),
+                                            completed_files,
+                                            total_files,
+                                        },
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Wait for remaining PAYLOAD_ACKs (or safe-disconnect fallback)
+            if !pending_acks.is_empty() {
+                let deadline = Instant::now() + ACK_TIMEOUT;
+                while !pending_acks.is_empty() {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err(QspError::Protocol(
+                            "Receiver did not acknowledge saving the files.".into(),
+                        ));
+                    }
+                    match timeout(rem, rx_ev_rx.recv()).await {
+                        Ok(Some(OutboundReadEvent::PayloadAck(pid))) => {
+                            pending_acks.remove(&pid);
+                        }
+                        Ok(Some(OutboundReadEvent::SafeDisconnectAck)) => {
+                            pending_acks.clear();
+                        }
+                        Ok(Some(OutboundReadEvent::Closed)) => {
+                            // Some peers close immediately after sending final ack/saving
+                            break;
+                        }
+                        Ok(Some(OutboundReadEvent::Error(e))) => return Err(e),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = send_disconnection(send_encrypted).await;
+
+    let elapsed_ms = start_time.elapsed().as_millis() as u64;
+    let avg_bps = if elapsed_ms > 0 {
+        (total_bytes as u128 * 1000 / elapsed_ms as u128) as u64
+    } else {
+        total_bytes
+    };
+
+    let (text_content, text_kind) = match sent_text_content {
+        Some((c, k)) => (Some(c), Some(k)),
+        None => (None, None),
+    };
+
+    let _ = event_tx.send(QspEvent::TransferCompleted {
+        completed: CompletedTransfer {
+            transfer_id: transfer_id.to_string(),
+            direction: TransferDirection::Outbound,
+            device_name: target_device.name.clone(),
+            device_type: target_device.device_type,
+            saved_paths: sent_paths,
+            text_content,
+            text_kind,
+            total_bytes,
+            average_bps: avg_bps,
+            duration_ms: elapsed_ms,
+            peer_fingerprint: peer_fingerprint.to_string(),
+        },
+    });
+
+    Ok(())
+}
+
+async fn recv_sharing_or_cancel(
+    rx_ev_rx: &mut mpsc::Receiver<OutboundReadEvent>,
+    cancel_rx: &mut oneshot::Receiver<()>,
+    dur: Duration,
+) -> Result<SharingFrame> {
+    let deadline = Instant::now() + dur;
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(QspError::Canceled(CancellationReason::TimedOut));
+        }
+        tokio::select! {
+            _ = &mut *cancel_rx => {
+                return Err(QspError::Canceled(CancellationReason::UserCanceled));
+            }
+            ev = timeout(rem, rx_ev_rx.recv()) => {
+                match ev {
+                    Err(_) => return Err(QspError::Canceled(CancellationReason::TimedOut)),
+                    Ok(Some(OutboundReadEvent::Sharing(sf))) => return Ok(*sf),
+                    Ok(Some(OutboundReadEvent::Error(e))) => return Err(e),
+                    Ok(Some(OutboundReadEvent::Closed)) | Ok(None) => {
+                        return Err(QspError::Protocol("Connection closed by peer".into()));
+                    }
+                    Ok(Some(_)) => {}
+                }
+            }
+        }
+    }
+}
+
+async fn send_cancel_and_disconnect<F, Fut>(send_encrypted: &F) -> Result<()>
+where
+    F: Fn(OfflineFrame) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let cancel = SharingFrame {
+        version: Some(SharingVersion::V1 as i32),
+        v1: Some(SharingV1Frame {
+            r#type: Some(SharingFrameType::Cancel as i32),
+            ..Default::default()
+        }),
+    };
+    let _ = send_bytes_payload(send_encrypted, cancel.encode_to_vec(), rand_id()).await;
+    send_disconnection(send_encrypted).await
+}
+
+fn classify_file_type(mime: &str, path: &std::path::Path) -> ProtoFileType {
+    if mime.starts_with("image/") {
+        ProtoFileType::Image
+    } else if mime.starts_with("video/") {
+        ProtoFileType::Video
+    } else if mime.starts_with("audio/") {
+        ProtoFileType::Audio
+    } else if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("apk"))
+        .unwrap_or(false)
+    {
+        ProtoFileType::AndroidApp
+    } else if mime.starts_with("text/") || mime == "application/pdf" {
+        ProtoFileType::Document
+    } else {
+        ProtoFileType::Unknown
+    }
+}

@@ -1,0 +1,153 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light;
+  --bg-window: rgba(242, 242, 247, 0.92);
+  --bg-popover: rgba(246, 246, 249, 0.86);
+  --bg-sidebar: rgba(235, 236, 240, 0.78);
+  --bg-surface: rgba(255, 255, 255, 0.9);
+  --bg-surface-elevated: rgba(255, 255, 255, 0.98);
+  --bg-subtle: rgba(118, 118, 128, 0.12);
+  --bg-hover: rgba(118, 118, 128, 0.16);
+  --bg-segment: rgba(118, 118, 128, 0.12);
+  --bg-segment-active: #ffffff;
+  --border-hairline: rgba(60, 60, 67, 0.12);
+  --border-strong: rgba(60, 60, 67, 0.22);
+  --text-primary: #1c1c1e;
+  --text-secondary: rgba(60, 60, 67, 0.72);
+  --text-tertiary: rgba(60, 60, 67, 0.45);
+  --accent: #007aff;
+  --accent-hover: #0066d6;
+  --accent-soft: rgba(0, 122, 255, 0.12);
+  --green: #34c759;
+  --amber: #ff9500;
+  --red: #ff3b30;
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.04), 0 0 0 0.5px rgba(60, 60, 67, 0.08);
+  --shadow-popover: 0 20px 50px rgba(0, 0, 0, 0.18), 0 0 0 0.5px rgba(60, 60, 67, 0.16);
+  --shadow-thumb: 0 1px 3px rgba(0, 0, 0, 0.12), 0 0 0 0.5px rgba(0, 0, 0, 0.04);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-window: rgba(28, 28, 30, 0.92);
+  --bg-popover: rgba(34, 34, 38, 0.84);
+  --bg-sidebar: rgba(38, 38, 42, 0.78);
+  --bg-surface: rgba(44, 44, 46, 0.86);
+  --bg-surface-elevated: rgba(54, 54, 58, 0.96);
+  --bg-subtle: rgba(118, 118, 128, 0.24);
+  --bg-hover: rgba(118, 118, 128, 0.32);
+  --bg-segment: rgba(118, 118, 128, 0.24);
+  --bg-segment-active: rgba(99, 99, 102, 0.9);
+  --border-hairline: rgba(255, 255, 255, 0.11);
+  --border-strong: rgba(255, 255, 255, 0.2);
+  --text-primary: #ffffff;
+  --text-secondary: rgba(235, 235, 245, 0.68);
+  --text-tertiary: rgba(235, 235, 245, 0.42);
+  --accent: #0a84ff;
+  --accent-hover: #389bff;
+  --accent-soft: rgba(10, 132, 255, 0.18);
+  --green: #30d158;
+  --amber: #ff9f0a;
+  --red: #ff453a;
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.26), inset 0 0.5px 0 rgba(255, 255, 255, 0.08);
+  --shadow-popover: 0 24px 60px rgba(0, 0, 0, 0.55), inset 0 0.5px 0 rgba(255, 255, 255, 0.18);
+  --shadow-thumb: 0 1px 3px rgba(0, 0, 0, 0.32);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", system-ui, sans-serif;
+  color: var(--text-primary);
+  background: transparent;
+  -webkit-font-smoothing: antialiased;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Native Cupertino Material Surfaces */
+.cu-window {
+  background: var(--bg-window);
+}
+
+.cu-popover {
+  background: var(--bg-popover);
+  backdrop-filter: blur(40px) saturate(190%);
+  -webkit-backdrop-filter: blur(40px) saturate(190%);
+  box-shadow: var(--shadow-popover);
+}
+
+.cu-sidebar {
+  background: var(--bg-sidebar);
+  backdrop-filter: blur(32px) saturate(180%);
+  -webkit-backdrop-filter: blur(32px) saturate(180%);
+}
+
+.cu-group {
+  background: var(--bg-surface);
+  border: 0.5px solid var(--border-hairline);
+  box-shadow: var(--shadow-card);
+  border-radius: 12px;
+}
+
+.cu-elevated {
+  background: var(--bg-surface-elevated);
+  border: 0.5px solid var(--border-hairline);
+  box-shadow: var(--shadow-popover);
+  backdrop-filter: blur(28px) saturate(180%);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
+}
+
+/* Legacy aliases kept crisp for any shared classes */
+.glass-sidebar { background: var(--bg-sidebar); backdrop-filter: blur(32px) saturate(180%); }
+.glass-card { background: var(--bg-surface); border: 0.5px solid var(--border-hairline); box-shadow: var(--shadow-card); }
+.glass-elevated { background: var(--bg-surface-elevated); border: 0.5px solid var(--border-hairline); box-shadow: var(--shadow-popover); }
+
+@keyframes radar-ping {
+  0% {
+    transform: scale(0.78);
+    opacity: 0.42;
+  }
+  70% {
+    opacity: 0.08;
+  }
+  100% {
+    transform: scale(1.48);
+    opacity: 0;
+  }
+}
+
+.animate-radar-1 {
+  animation: radar-ping 3.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.animate-radar-2 {
+  animation: radar-ping 3.2s cubic-bezier(0.22, 1, 0.36, 1) 1.6s infinite;
+}
+
+@keyframes cu-blade {
+  0% { opacity: 1; }
+  100% { opacity: 0.18; }
+}
+
+.cu-spinner-blade {
+  animation: cu-blade 0.96s linear infinite;
+}
+
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 9999px;
+}

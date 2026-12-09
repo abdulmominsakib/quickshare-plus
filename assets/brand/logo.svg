@@ -1,0 +1,51 @@
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bgGrad" x1="120" y1="80" x2="904" y2="944" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="58%" stop-color="#F2F5FA" />
+      <stop offset="100%" stop-color="#E3EAF4" />
+    </linearGradient>
+    <linearGradient id="innerRim" x1="512" y1="68" x2="512" y2="956" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95" />
+      <stop offset="100%" stop-color="#C2CEDF" stop-opacity="0.6" />
+    </linearGradient>
+    <linearGradient id="sendArrow" x1="236" y1="364" x2="788" y2="364" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2997FF" />
+      <stop offset="100%" stop-color="#0066EC" />
+    </linearGradient>
+    <linearGradient id="recvArrow" x1="788" y1="660" x2="236" y2="660" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2C2C2E" />
+      <stop offset="100%" stop-color="#141416" />
+    </linearGradient>
+    <filter id="cardShadow" x="34" y="34" width="956" height="966" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="16" stdDeviation="22" flood-color="#0B1324" flood-opacity="0.14" />
+    </filter>
+    <filter id="arrowShadow" x="196" y="216" width="632" height="612" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#003E9C" flood-opacity="0.14" />
+    </filter>
+  </defs>
+
+  <!-- macOS Squircle Base -->
+  <g filter="url(#cardShadow)">
+    <rect x="74" y="74" width="876" height="876" rx="206" fill="url(#bgGrad)" />
+    <rect x="76" y="76" width="872" height="872" rx="204" stroke="url(#innerRim)" stroke-width="4" />
+  </g>
+
+  <!-- Subtle AirDrop-inspired Concentric Rings -->
+  <circle cx="512" cy="512" r="326" stroke="#007AFF" stroke-opacity="0.075" stroke-width="3" />
+  <circle cx="512" cy="512" r="228" stroke="#007AFF" stroke-opacity="0.11" stroke-width="3" />
+
+  <!-- Minimalist Interlocking Two-Arrow Mark -->
+  <g filter="url(#arrowShadow)">
+    <!-- Upper Right-Pointing Arrow -->
+    <path
+      d="M276 382 H678 L586 290 C570 274 570 248 586 232 C602 216 628 216 644 232 L788 376 C804 392 804 418 788 434 C780 442 770 446 759 446 H276 C253 446 234 427 234 404 C234 392 253 382 276 382 Z"
+      fill="url(#sendArrow)"
+    />
+    <!-- Lower Left-Pointing Arrow -->
+    <path
+      d="M748 642 H346 L438 734 C454 750 454 776 438 792 C422 808 396 808 380 792 L236 648 C220 632 220 606 236 590 C244 582 254 578 265 578 H748 C771 578 790 597 790 620 C790 632 771 642 748 642 Z"
+      fill="url(#recvArrow)"
+    />
+  </g>
+</svg>

@@ -1,0 +1,494 @@
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Instant;
+use tokio::process::Command;
+
+use crate::error::{QspError, Result};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsbDeviceInfo {
+    pub serial: String,
+    pub model: String,
+    pub state: String, // "device" | "unauthorized" | "offline" | "mtp_only"
+    pub transport: String, // "adb" | "mtp_hardware"
+    pub android_version: Option<String>,
+    pub battery_level: Option<u8>,
+    pub total_bytes: Option<u64>,
+    pub free_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsbScanResult {
+    pub adb_available: bool,
+    pub adb_path: Option<String>,
+    pub devices: Vec<UsbDeviceInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsbEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsbTransferResult {
+    pub files_transferred: usize,
+    pub total_bytes: u64,
+    pub duration_ms: u64,
+    pub average_bps: u64,
+}
+
+pub fn find_adb_binary() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("ADB_PATH") {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let sdk_adb = PathBuf::from(home).join("Library/Android/sdk/platform-tools/adb");
+        if sdk_adb.is_file() {
+            return Some(sdk_adb);
+        }
+    }
+    for candidate in [
+        "/opt/homebrew/bin/adb",
+        "/usr/local/bin/adb",
+        "/usr/bin/adb",
+    ] {
+        let pb = PathBuf::from(candidate);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let pb = dir.join("adb");
+            if pb.is_file() {
+                return Some(pb);
+            }
+        }
+    }
+    None
+}
+
+pub async fn scan_usb_devices() -> UsbScanResult {
+    let adb = find_adb_binary();
+    let adb_path = adb.as_ref().map(|p| p.display().to_string());
+    let mut devices = Vec::new();
+
+    if let Some(adb_bin) = adb {
+        if let Ok(out) = Command::new(&adb_bin)
+            .args(["devices", "-l"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines().skip(1) {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+                    if parts.len() < 2 {
+                        continue;
+                    }
+                    let serial = parts[0].to_string();
+                    let state = parts[1].to_string();
+                    let mut model = serial.clone();
+                    for tok in &parts[2..] {
+                        if let Some(m) = tok.strip_prefix("model:") {
+                            model = m.replace('_', " ");
+                        }
+                    }
+
+                    let mut info = UsbDeviceInfo {
+                        serial: serial.clone(),
+                        model,
+                        state: state.clone(),
+                        transport: "adb".into(),
+                        android_version: None,
+                        battery_level: None,
+                        total_bytes: None,
+                        free_bytes: None,
+                    };
+
+                    if state == "device" {
+                        info.android_version =
+                            adb_shell_trim(&adb_bin, &serial, "getprop ro.build.version.release")
+                                .await;
+                        if let Some(bat) =
+                            adb_shell_trim(&adb_bin, &serial, "dumpsys battery | grep level")
+                                .await
+                        {
+                            info.battery_level = bat
+                                .split(':')
+                                .nth(1)
+                                .and_then(|v| v.trim().parse::<u8>().ok());
+                        }
+                        if let Some(df) = adb_shell_trim(&adb_bin, &serial, "df -k /sdcard").await {
+                            for df_line in df.lines().skip(1) {
+                                let cols: Vec<&str> = df_line.split_whitespace().collect();
+                                if cols.len() >= 4 {
+                                    if let (Ok(total_kb), Ok(avail_kb)) =
+                                        (cols[1].parse::<u64>(), cols[3].parse::<u64>())
+                                    {
+                                        info.total_bytes = Some(total_kb * 1024);
+                                        info.free_bytes = Some(avail_kb * 1024);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    devices.push(info);
+                }
+            }
+        }
+    }
+
+    // Also probe macOS USB hardware tree so MTP-only phones appear with helpful guidance
+    #[cfg(target_os = "macos")]
+    {
+        let mtp_devices = probe_macos_android_usb().await;
+        for mtp in mtp_devices {
+            if devices.is_empty() {
+                devices.push(mtp);
+            }
+        }
+    }
+
+    UsbScanResult {
+        adb_available: adb_path.is_some(),
+        adb_path,
+        devices,
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn probe_macos_android_usb() -> Vec<UsbDeviceInfo> {
+    let Ok(out) = Command::new("system_profiler")
+        .args(["SPUSBDataType", "-json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    collect_usb_items(&json, &mut found);
+    found
+}
+
+#[cfg(target_os = "macos")]
+fn collect_usb_items(val: &serde_json::Value, out: &mut Vec<UsbDeviceInfo>) {
+    const ANDROID_VENDORS: &[&str] = &[
+        "0x18d1", // Google
+        "0x04e8", // Samsung
+        "0x2717", // Xiaomi
+        "0x2a70", // OnePlus
+        "0x22d9", // Oppo / Realme
+        "0x22b8", // Motorola
+        "0x12d1", // Huawei
+        "0x0fce", // Sony
+        "0x0b05", // Asus
+        "0x3537", // Nothing
+        "0x1004", // LG
+        "0x0bb4", // HTC
+        "0x2ae5", // Fairphone
+    ];
+    match val {
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_usb_items(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if let Some(vid) = map.get("vendor_id").and_then(|v| v.as_str()) {
+                let vid_lower = vid.to_ascii_lowercase();
+                if ANDROID_VENDORS.iter().any(|av| vid_lower.starts_with(av)) {
+                    let name = map
+                        .get("_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Android USB Device")
+                        .to_string();
+                    let serial = map
+                        .get("serial_num")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("usb-mtp")
+                        .to_string();
+                    out.push(UsbDeviceInfo {
+                        serial,
+                        model: name,
+                        state: "mtp_only".into(),
+                        transport: "mtp_hardware".into(),
+                        android_version: None,
+                        battery_level: None,
+                        total_bytes: None,
+                        free_bytes: None,
+                    });
+                }
+            }
+            for (_, v) in map {
+                collect_usb_items(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn adb_shell_trim(adb: &Path, serial: &str, cmd: &str) -> Option<String> {
+    let out = Command::new(adb)
+        .args(["-s", serial, "shell", cmd])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn require_adb() -> Result<PathBuf> {
+    find_adb_binary().ok_or_else(|| {
+        QspError::Usb("ADB binary not found. Install android-platform-tools or set ADB_PATH.".into())
+    })
+}
+
+fn shell_escape(path: &str) -> String {
+    format!("'{}'", path.replace('\'', "'\\''"))
+}
+
+pub async fn usb_list_dir(serial: &str, path: &str) -> Result<Vec<UsbEntry>> {
+    let adb = require_adb()?;
+    let clean_path = if path.trim().is_empty() {
+        "/sdcard"
+    } else {
+        path.trim()
+    };
+    let cmd = format!("ls -la {}", shell_escape(clean_path));
+    let out = Command::new(adb)
+        .args(["-s", serial, "shell", &cmd])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await?;
+    if !out.status.success() {
+        return Err(QspError::Usb(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
+    }
+
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("total ") {
+            continue;
+        }
+        if let Some(entry) = parse_ls_line(clean_path, trimmed) {
+            entries.push(entry);
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+
+    Ok(entries)
+}
+
+fn parse_ls_line(parent: &str, line: &str) -> Option<UsbEntry> {
+    // Toybox / Android `ls -la` format:
+    // drwxrwx--x 4 root sdcard_rw 4096 2026-12-01 10:15 Download
+    // -rw-rw---- 1 u0_a123 media_rw 123456 2026-12-01 10:15 photo.jpg
+    let mut parts = line.splitn(8, char::is_whitespace);
+    let perms = parts.next()?;
+    let is_dir = perms.starts_with('d') || perms.starts_with('l');
+    if !perms.starts_with('-') && !is_dir {
+        return None;
+    }
+    // Skip links/owner/group by splitting carefully while preserving filename whitespace
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    if tokens.len() < 8 {
+        return None;
+    }
+    // Find date token YYYY-MM-DD
+    let date_idx = tokens.iter().position(|t| {
+        t.len() == 10 && t.as_bytes().get(4) == Some(&b'-') && t.as_bytes().get(7) == Some(&b'-')
+    })?;
+    if date_idx + 2 >= tokens.len() {
+        return None;
+    }
+    let size: u64 = tokens[date_idx - 1].parse().unwrap_or(0);
+    let modified = format!("{} {}", tokens[date_idx], tokens[date_idx + 1]);
+    let time_tok = tokens[date_idx + 1];
+    let time_byte_pos = line.find(time_tok)?;
+    let raw_name = line[time_byte_pos + time_tok.len()..].trim();
+    let name = raw_name
+        .split(" -> ")
+        .next()
+        .unwrap_or(raw_name)
+        .to_string();
+    if name == "." || name == ".." || name.is_empty() {
+        return None;
+    }
+    let full_path = if parent == "/" {
+        format!("/{name}")
+    } else {
+        format!("{}/{}", parent.trim_end_matches('/'), name)
+    };
+    Some(UsbEntry {
+        name,
+        path: full_path,
+        is_dir,
+        size,
+        modified,
+    })
+}
+
+pub async fn usb_pull_files(
+    serial: &str,
+    remote_paths: Vec<String>,
+    local_dir: &Path,
+) -> Result<UsbTransferResult> {
+    let adb = require_adb()?;
+    std::fs::create_dir_all(local_dir)?;
+    let start = Instant::now();
+    let mut total_bytes = 0u64;
+    let mut count = 0usize;
+
+    for rp in remote_paths {
+        let base = Path::new(&rp)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "item".into());
+        let dest = local_dir.join(&base);
+        let out = Command::new(&adb)
+            .args(["-s", serial, "pull", &rp, &dest.display().to_string()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await?;
+        if !out.status.success() {
+            return Err(QspError::Usb(
+                String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            ));
+        }
+        if let Ok(m) = std::fs::metadata(&dest) {
+            total_bytes += m.len();
+        }
+        count += 1;
+    }
+
+    let elapsed_ms = start.elapsed().as_millis().max(1) as u64;
+    let avg_bps = (total_bytes as u128 * 1000 / elapsed_ms as u128) as u64;
+    Ok(UsbTransferResult {
+        files_transferred: count,
+        total_bytes,
+        duration_ms: elapsed_ms,
+        average_bps: avg_bps,
+    })
+}
+
+pub async fn usb_push_files(
+    serial: &str,
+    local_paths: Vec<PathBuf>,
+    remote_dir: &str,
+) -> Result<UsbTransferResult> {
+    let adb = require_adb()?;
+    let start = Instant::now();
+    let mut total_bytes = 0u64;
+    let mut count = 0usize;
+    let target_dir = if remote_dir.trim().is_empty() {
+        "/sdcard/Download"
+    } else {
+        remote_dir.trim()
+    };
+
+    for lp in local_paths {
+        if let Ok(m) = std::fs::metadata(&lp) {
+            total_bytes += m.len();
+        }
+        let out = Command::new(&adb)
+            .args(["-s", serial, "push", &lp.display().to_string(), target_dir])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await?;
+        if !out.status.success() {
+            return Err(QspError::Usb(
+                String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            ));
+        }
+        count += 1;
+    }
+
+    let elapsed_ms = start.elapsed().as_millis().max(1) as u64;
+    let avg_bps = (total_bytes as u128 * 1000 / elapsed_ms as u128) as u64;
+    Ok(UsbTransferResult {
+        files_transferred: count,
+        total_bytes,
+        duration_ms: elapsed_ms,
+        average_bps: avg_bps,
+    })
+}
+
+pub async fn usb_mkdir(serial: &str, path: &str) -> Result<()> {
+    let adb = require_adb()?;
+    let cmd = format!("mkdir -p {}", shell_escape(path));
+    let out = Command::new(adb)
+        .args(["-s", serial, "shell", &cmd])
+        .output()
+        .await?;
+    if !out.status.success() {
+        return Err(QspError::Usb(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub async fn usb_delete(serial: &str, paths: Vec<String>) -> Result<()> {
+    let adb = require_adb()?;
+    for p in paths {
+        let cmd = format!("rm -rf {}", shell_escape(&p));
+        let out = Command::new(&adb)
+            .args(["-s", serial, "shell", &cmd])
+            .output()
+            .await?;
+        if !out.status.success() {
+            return Err(QspError::Usb(
+                String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
