@@ -16,6 +16,7 @@ import { CupertinoSegmented, CupertinoSwitch } from "./CupertinoControls";
 import type {
   AppearanceMode,
   AppSettings,
+  AutoCopyMode,
   DoctorReport,
   TrustedDevice,
 } from "../types";
@@ -206,6 +207,48 @@ export function DoctorSettingsView({
                 subtitle="Show native notifications on incoming requests and completed transfers"
                 checked={settings.notificationsEnabled}
                 onChange={(v) => onSaveSettings({ ...settings, notificationsEnabled: v })}
+              />
+            </div>
+          </div>
+
+          {/* Instant Clipboard */}
+          <div className="glass-card rounded-2xl p-4 space-y-3.5">
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
+                  Auto-copy Received Text
+                </div>
+                <div className="text-[12px] text-[var(--text-secondary)]">
+                  Automatically copy incoming Quick Share text &amp; links to macOS clipboard
+                </div>
+              </div>
+              <CupertinoSegmented<AutoCopyMode>
+                compact
+                value={settings.autoCopyClipboard}
+                onChange={(autoCopyClipboard) =>
+                  onSaveSettings({ ...settings, autoCopyClipboard })
+                }
+                options={[
+                  { id: "trusted_only", label: "Trusted" },
+                  { id: "always", label: "Always" },
+                  { id: "off", label: "Off" },
+                ]}
+              />
+            </div>
+            <div className="border-t border-[var(--border-hairline)] pt-3.5">
+              <ToggleRow
+                title="Skip Sensitive Text"
+                subtitle="Do not auto-copy items Android flags as passwords or sensitive"
+                checked={settings.skipSensitiveClipboard}
+                onChange={(v) => onSaveSettings({ ...settings, skipSensitiveClipboard: v })}
+              />
+            </div>
+            <div className="border-t border-[var(--border-hairline)] pt-3.5">
+              <ToggleRow
+                title="Global Send Clipboard Shortcut (⌥⌘C)"
+                subtitle="Press ⌥⌘C anywhere on macOS to send your current clipboard to your active Android device"
+                checked={settings.clipboardShortcutEnabled}
+                onChange={(v) => onSaveSettings({ ...settings, clipboardShortcutEnabled: v })}
               />
             </div>
           </div>

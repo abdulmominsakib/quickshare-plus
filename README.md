@@ -18,7 +18,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/abdulmominsakib/quickshare-plus/releases/latest"><strong>Download v1.0.0 (.dmg)</strong></a>
+    <a href="https://github.com/abdulmominsakib/quickshare-plus/releases/latest"><strong>Download v1.1.0 (.dmg)</strong></a>
     &nbsp;·&nbsp;
     <a href="#features">Features</a>
     &nbsp;·&nbsp;
@@ -40,7 +40,7 @@
 
 - **High-Throughput Rust Transfer Pipeline** — Pipelined async `512 KiB` disk I/O, bounded channels, hardware-friendly RustCrypto AES-256-CBC + HMAC-SHA256 encryption, and `2 MiB` tuned TCP buffers (`TCP_NODELAY`) for fast LAN transfers.
 - **Unlimited Files & Nested Folders** — Drag and drop any number of files or deeply nested directories while preserving folder hierarchy, with built-in path-traversal protection.
-- **Instant Text & URL Payloads** — Send and receive `http`/`https` links and clipboard text directly, with one-click copy or open.
+- **Instant Text & URL Payloads** — Send and receive `http`/`https` links and clipboard text directly, with automatic macOS clipboard copy for Trusted & QR-paired devices (skipping sensitive items), one-click copy/open, and a global `⌥⌘C` Send Clipboard shortcut.
 - **End-to-End Encryption & Trusted Devices** — UKEY2 P-256 ECDH key exchange with 4-digit PIN verification by default, plus opt-in cryptographic Trusted Device pinning for instant future transfers.
 - **Send & Receive QR Pairing** — Full `https://quickshare.google/qrcode#key=...` QR code pairing to connect directly over Wi-Fi without relying on Bluetooth discovery.
 - **Android USB Storage Browser** — Built-in ADB file browser (pull, push, create folder, delete, live storage meter) alongside macOS USB hardware detection.
@@ -84,7 +84,7 @@
 
 ## Installation
 
-1. Download the signed and Apple-notarized DMG from the [**Latest Release**](https://github.com/abdulmominsakib/quickshare-plus/releases/latest) (`QuickShare+_1.0.0_aarch64.dmg`).
+1. Download the signed and Apple-notarized DMG from the [**Latest Release**](https://github.com/abdulmominsakib/quickshare-plus/releases/latest) (`QuickShare+_1.1.0_aarch64.dmg`).
 2. Open the `.dmg` and drag **QuickShare+** into your **Applications** folder.
 3. Launch **QuickShare+** and allow **Local Network** access when prompted so mDNS discovery and LAN transfers can operate.
 

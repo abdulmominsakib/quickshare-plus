@@ -9,11 +9,242 @@ use qsp_core::{
     TrustedDevice, VisibilityMode,
 };
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
 use crate::state::{AppSettings, AppState, AppStateSnapshot, HistoryEntry, TrayActivityState};
+
+pub const CLIPBOARD_SHORTCUT_STR: &str = "CommandOrControl+Alt+C";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickClipboardResult {
+    pub status: String, // "sent" | "needs_target" | "no_devices" | "empty"
+    pub transfer_id: Option<String>,
+    pub device_name: Option<String>,
+    pub text: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PrefillTextPayload {
+    text: String,
+    reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OutboundStartedPayload {
+    transfer_id: String,
+    device_name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ToastPayload {
+    message: String,
+    is_error: bool,
+}
+
+pub fn sync_clipboard_shortcut(app: &AppHandle, enabled: bool) {
+    let Ok(shortcut) = CLIPBOARD_SHORTCUT_STR.parse::<Shortcut>() else {
+        tracing::warn!("Failed to parse clipboard shortcut: {CLIPBOARD_SHORTCUT_STR}");
+        return;
+    };
+    let gs = app.global_shortcut();
+    if enabled {
+        if !gs.is_registered(shortcut) {
+            if let Err(e) = gs.register(shortcut) {
+                tracing::warn!("Could not register global shortcut {CLIPBOARD_SHORTCUT_STR}: {e}");
+            }
+        }
+    } else {
+        let _ = gs.unregister(shortcut);
+    }
+}
+
+pub fn detect_text_kind(text: &str) -> TextKind {
+    let trimmed = text.trim();
+    if (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+        && !trimmed.chars().any(char::is_whitespace)
+    {
+        TextKind::Url
+    } else {
+        TextKind::Plain
+    }
+}
+
+pub async fn trigger_quick_send_clipboard(
+    app: AppHandle,
+    explicit_device_id: Option<String>,
+    from_shortcut: bool,
+) -> Result<QuickClipboardResult, String> {
+    let state = app.state::<AppState>();
+    let raw_text = app.clipboard().read_text().unwrap_or_default();
+    if raw_text.trim().is_empty() {
+        if from_shortcut {
+            let notifications_enabled = state.settings.read().unwrap().notifications_enabled;
+            if notifications_enabled {
+                let _ = app
+                    .notification()
+                    .builder()
+                    .title("QuickShare+ Clipboard")
+                    .body("No text in clipboard to send.")
+                    .show();
+            }
+            let _ = app.emit(
+                "qsp:toast",
+                ToastPayload {
+                    message: "Clipboard has no text to send".into(),
+                    is_error: true,
+                },
+            );
+        }
+        return Ok(QuickClipboardResult {
+            status: "empty".into(),
+            transfer_id: None,
+            device_name: None,
+            text: None,
+            message: "Clipboard has no text to send".into(),
+        });
+    }
+
+    let peers = state.manager.discovered_devices();
+    let (last_target, favorites, notifications_enabled) = {
+        let s = state.settings.read().unwrap();
+        (
+            s.last_text_target_id.clone(),
+            s.favorite_device_ids.clone(),
+            s.notifications_enabled,
+        )
+    };
+
+    let selected_peer = if let Some(ref id) = explicit_device_id {
+        peers.iter().find(|d| &d.id == id).cloned()
+    } else {
+        last_target
+            .as_deref()
+            .and_then(|id| peers.iter().find(|d| d.id == id))
+            .or_else(|| peers.iter().find(|d| favorites.contains(&d.id)))
+            .or_else(|| peers.iter().find(|d| d.qr_paired))
+            .or_else(|| if peers.len() == 1 { Some(&peers[0]) } else { None })
+            .cloned()
+    };
+
+    let Some(target) = selected_peer else {
+        let no_devices = peers.is_empty();
+        if no_devices {
+            let _ = state.manager.refresh_advertising();
+        }
+        let reason = if no_devices {
+            "no_devices"
+        } else {
+            "choose_device"
+        };
+        if from_shortcut {
+            let _ = app.emit(
+                "qsp:prefill-text",
+                PrefillTextPayload {
+                    text: raw_text.clone(),
+                    reason: reason.into(),
+                },
+            );
+            if let Some(pop) = app.get_webview_window("popover") {
+                crate::position_popover_near_rect(&pop, None, None);
+                let _ = pop.show();
+                let _ = pop.set_focus();
+            }
+            if no_devices && notifications_enabled {
+                let _ = app
+                    .notification()
+                    .builder()
+                    .title("No nearby Android device")
+                    .body("Open Quick Share on your phone and try again.")
+                    .show();
+            }
+        }
+        let msg = if no_devices {
+            "No nearby Quick Share devices found".to_string()
+        } else {
+            "Choose a nearby device to send clipboard".to_string()
+        };
+        return Ok(QuickClipboardResult {
+            status: if no_devices {
+                "no_devices".into()
+            } else {
+                "needs_target".into()
+            },
+            transfer_id: None,
+            device_name: None,
+            text: Some(raw_text),
+            message: msg,
+        });
+    };
+
+    let kind = detect_text_kind(&raw_text);
+    let payload_text = if kind == TextKind::Url {
+        raw_text.trim().to_string()
+    } else {
+        raw_text.clone()
+    };
+    state.set_tray_state(TrayActivityState::Discovering {
+        label: "Sending clip…".into(),
+    });
+
+    match state
+        .manager
+        .send_text(&target.id, payload_text.clone(), kind)
+        .await
+    {
+        Ok(tid) => {
+            let updated_settings = {
+                let mut s = state.settings.write().unwrap();
+                s.last_text_target_id = Some(target.id.clone());
+                s.clone()
+            };
+            state.save_settings();
+            let _ = app.emit("qsp:settings-updated", &updated_settings);
+            let _ = app.emit(
+                "qsp:outbound-started",
+                OutboundStartedPayload {
+                    transfer_id: tid.clone(),
+                    device_name: target.name.clone(),
+                },
+            );
+            Ok(QuickClipboardResult {
+                status: "sent".into(),
+                transfer_id: Some(tid),
+                device_name: Some(target.name.clone()),
+                text: Some(payload_text),
+                message: format!("Sending clipboard to {}", target.name),
+            })
+        }
+        Err(e) => {
+            let paused = state.settings.read().unwrap().visibility == VisibilityMode::Paused;
+            state.set_tray_state(if paused {
+                TrayActivityState::Paused
+            } else {
+                TrayActivityState::Idle
+            });
+            let err_msg = e.user_message();
+            if from_shortcut {
+                let _ = app.emit(
+                    "qsp:toast",
+                    ToastPayload {
+                        message: err_msg.clone(),
+                        is_error: true,
+                    },
+                );
+            }
+            Err(err_msg)
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,7 +293,11 @@ pub fn hide_popover(app: AppHandle) {
 }
 
 #[tauri::command]
-pub fn update_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<AppSettings, String> {
+pub fn update_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    settings: AppSettings,
+) -> Result<AppSettings, String> {
     let old = state.settings.read().unwrap().clone();
     if settings.device_name != old.device_name {
         state
@@ -87,9 +322,13 @@ pub fn update_settings(state: State<'_, AppState>, settings: AppSettings) -> Res
             TrayActivityState::Idle
         });
     }
+    if settings.clipboard_shortcut_enabled != old.clipboard_shortcut_enabled {
+        sync_clipboard_shortcut(&app, settings.clipboard_shortcut_enabled);
+    }
     *state.settings.write().unwrap() = settings.clone();
     state.save_settings();
     state.sync_trust_to_manager();
+    let _ = app.emit("qsp:settings-updated", &settings);
     Ok(settings)
 }
 
@@ -177,6 +416,7 @@ pub async fn start_send_files(
 
 #[tauri::command]
 pub async fn start_send_text(
+    app: AppHandle,
     state: State<'_, AppState>,
     device_id: String,
     content: String,
@@ -190,7 +430,15 @@ pub async fn start_send_text(
         .send_text(&device_id, content, kind)
         .await
         .map_err(|e| e.user_message());
-    if res.is_err() {
+    if res.is_ok() {
+        let updated_settings = {
+            let mut s = state.settings.write().unwrap();
+            s.last_text_target_id = Some(device_id);
+            s.clone()
+        };
+        state.save_settings();
+        let _ = app.emit("qsp:settings-updated", &updated_settings);
+    } else {
         let paused = state.settings.read().unwrap().visibility == VisibilityMode::Paused;
         state.set_tray_state(if paused {
             TrayActivityState::Paused
@@ -199,6 +447,14 @@ pub async fn start_send_text(
         });
     }
     res
+}
+
+#[tauri::command]
+pub async fn quick_send_clipboard(
+    app: AppHandle,
+    device_id: Option<String>,
+) -> Result<QuickClipboardResult, String> {
+    trigger_quick_send_clipboard(app, device_id, false).await
 }
 
 #[tauri::command]
@@ -406,6 +662,7 @@ pub async fn usb_pull_files(
         saved_paths,
         text_content: None,
         text_kind: None,
+        auto_copied: false,
         total_bytes: res.total_bytes,
         average_bps: res.average_bps,
         duration_ms: res.duration_ms,
@@ -451,6 +708,7 @@ pub async fn usb_push_files(
         saved_paths: local_paths,
         text_content: None,
         text_kind: None,
+        auto_copied: false,
         total_bytes: res.total_bytes,
         average_bps: res.average_bps,
         duration_ms: res.duration_ms,
@@ -518,4 +776,25 @@ pub async fn pick_download_dir(
     let res = rx.await.map_err(|e| e.to_string());
     state.suppress_popover_blur.store(false, Ordering::SeqCst);
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::detect_text_kind;
+    use qsp_core::TextKind;
+
+    #[test]
+    fn detect_text_kind_handles_urls_and_plain_text() {
+        assert_eq!(detect_text_kind("https://example.com/a?b=1"), TextKind::Url);
+        assert_eq!(detect_text_kind("  http://localhost:3000/test \n"), TextKind::Url);
+        assert_eq!(
+            detect_text_kind("Check out https://example.com today"),
+            TextKind::Plain
+        );
+        assert_eq!(
+            detect_text_kind("https://example.com\nhttps://other.com"),
+            TextKind::Plain
+        );
+        assert_eq!(detect_text_kind("hello world"), TextKind::Plain);
+    }
 }

@@ -3,21 +3,60 @@ mod state;
 mod tray_icons;
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::RwLock;
 use std::time::Duration;
 
-use qsp_core::{ManagerConfig, QspEvent, QuickShareManager, VisibilityMode};
+use qsp_core::{ManagerConfig, QspEvent, QuickShareManager, TransferDirection, VisibilityMode};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Emitter, Manager, PhysicalPosition, Position, Size, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, Position, Size, WindowEvent};
+use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_notification::NotificationExt;
 
-use crate::state::{AppState, HistoryEntry, TrayActivityState};
+use crate::state::{AppState, AutoCopyMode, HistoryEntry, TrayActivityState};
 
 const POPOVER_LOGICAL_WIDTH: f64 = 392.0;
 
-fn position_popover_near_rect(
+pub(crate) fn should_auto_copy_inbound(
+    mode: AutoCopyMode,
+    skip_sensitive: bool,
+    is_trusted: bool,
+    qr_verified: bool,
+    is_sensitive: bool,
+) -> bool {
+    let allowed_by_trust = match mode {
+        AutoCopyMode::Off => false,
+        AutoCopyMode::TrustedOnly => is_trusted || qr_verified,
+        AutoCopyMode::Always => true,
+    };
+    let allowed_by_sensitivity = !(skip_sensitive && is_sensitive);
+    allowed_by_trust && allowed_by_sensitivity
+}
+
+pub(crate) fn flash_tray_briefly(handle: AppHandle, label: String) {
+    let st = handle.state::<AppState>();
+    let gen = st.tray_flash_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    st.set_tray_state(TrayActivityState::Flash { label });
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let st = handle.state::<AppState>();
+        if st.tray_flash_gen.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        let paused = st.settings.read().unwrap().visibility == VisibilityMode::Paused;
+        let mut guard = st.tray_state.write().unwrap();
+        if matches!(*guard, TrayActivityState::Flash { .. }) {
+            *guard = if paused {
+                TrayActivityState::Paused
+            } else {
+                TrayActivityState::Idle
+            };
+        }
+    });
+}
+
+pub(crate) fn position_popover_near_rect(
     pop: &tauri::WebviewWindow,
     rect_pos: Option<Position>,
     rect_size: Option<Size>,
@@ -79,6 +118,7 @@ pub fn run() {
             } else {
                 TrayActivityState::Idle
             };
+            let initial_shortcut_enabled = settings.clipboard_shortcut_enabled;
 
             let mgr_cfg = ManagerConfig {
                 device_name: settings.device_name.clone(),
@@ -101,16 +141,44 @@ pub fn run() {
                 trusted_devices: RwLock::new(trusted),
                 history: RwLock::new(history),
                 tray_state: RwLock::new(initial_tray),
+                tray_flash_gen: AtomicU64::new(0),
                 suppress_popover_blur: AtomicBool::new(false),
             };
             app.manage(app_state);
 
+            #[cfg(desktop)]
+            {
+                use tauri_plugin_global_shortcut::{Builder, Shortcut, ShortcutState};
+                let target_shortcut: Option<Shortcut> =
+                    commands::CLIPBOARD_SHORTCUT_STR.parse().ok();
+                app.handle().plugin(
+                    Builder::new()
+                        .with_handler(move |app, shortcut, event| {
+                            if event.state() == ShortcutState::Pressed {
+                                if let Some(ref expected) = target_shortcut {
+                                    if shortcut == expected {
+                                        let app_clone = app.clone();
+                                        tauri::async_runtime::spawn(async move {
+                                            let _ = commands::trigger_quick_send_clipboard(
+                                                app_clone, None, true,
+                                            )
+                                            .await;
+                                        });
+                                    }
+                                }
+                            }
+                        })
+                        .build(),
+                )?;
+                commands::sync_clipboard_shortcut(app.handle(), initial_shortcut_enabled);
+            }
+
             // Forward core events to frontend, record history & drive menu bar loading/progress state
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                while let Ok(ev) = rx.recv().await {
+                while let Ok(mut ev) = rx.recv().await {
                     let st = handle.state::<AppState>();
-                    match &ev {
+                    match &mut ev {
                         QspEvent::IncomingRequest { request } => {
                             st.set_tray_state(TrayActivityState::PendingIncoming { count: 1 });
                             if let Some(pop) = handle.get_webview_window("popover") {
@@ -168,17 +236,77 @@ pub fn run() {
                             });
                         }
                         QspEvent::TransferCompleted { completed } => {
-                            st.push_history(HistoryEntry::from(completed));
-                            let paused =
-                                st.settings.read().unwrap().visibility == VisibilityMode::Paused;
-                            st.set_tray_state(if paused {
-                                TrayActivityState::Paused
+                            if completed.direction == TransferDirection::Inbound {
+                                if let Some(ref text) = completed.text_content {
+                                    if !text.is_empty() {
+                                        let (auto_copy_mode, skip_sensitive) = {
+                                            let s = st.settings.read().unwrap();
+                                            (s.auto_copy_clipboard, s.skip_sensitive_clipboard)
+                                        };
+                                        let is_trusted = st
+                                            .trusted_devices
+                                            .read()
+                                            .unwrap()
+                                            .iter()
+                                            .any(|d| d.fingerprint == completed.peer_fingerprint);
+                                        if should_auto_copy_inbound(
+                                            auto_copy_mode,
+                                            skip_sensitive,
+                                            is_trusted,
+                                            completed.qr_verified,
+                                            completed.text_is_sensitive,
+                                        ) {
+                                            match handle.clipboard().write_text(text.clone()) {
+                                                Ok(()) => completed.auto_copied = true,
+                                                Err(e) => {
+                                                    tracing::warn!(
+                                                        "Failed to auto-copy inbound text to clipboard: {e}"
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            st.push_history(HistoryEntry::from(&*completed));
+                            if completed.auto_copied {
+                                flash_tray_briefly(handle.clone(), "Copied".into());
+                            } else if completed.direction == TransferDirection::Outbound
+                                && completed.text_content.is_some()
+                            {
+                                flash_tray_briefly(handle.clone(), "Sent clip".into());
                             } else {
-                                TrayActivityState::Idle
-                            });
+                                let paused =
+                                    st.settings.read().unwrap().visibility == VisibilityMode::Paused;
+                                st.set_tray_state(if paused {
+                                    TrayActivityState::Paused
+                                } else {
+                                    TrayActivityState::Idle
+                                });
+                            }
+
                             if st.settings.read().unwrap().notifications_enabled {
                                 let title = format!("QuickShare+ • {}", completed.device_name);
-                                let body = if let Some(txt) = &completed.text_content {
+                                let body = if completed.auto_copied {
+                                    let preview: String = completed
+                                        .text_content
+                                        .as_deref()
+                                        .unwrap_or("")
+                                        .chars()
+                                        .take(80)
+                                        .collect();
+                                    format!("Copied to clipboard: {preview}")
+                                } else if completed.direction == TransferDirection::Inbound
+                                    && completed.text_content.is_some()
+                                    && completed.text_is_sensitive
+                                {
+                                    "Received sensitive text (not auto-copied)".to_string()
+                                } else if completed.direction == TransferDirection::Outbound
+                                    && completed.text_content.is_some()
+                                {
+                                    format!("Sent clipboard text to {}", completed.device_name)
+                                } else if let Some(txt) = &completed.text_content {
                                     format!(
                                         "Received text: {}",
                                         txt.chars().take(80).collect::<String>()
@@ -216,11 +344,21 @@ pub fn run() {
                 MenuItem::with_id(app, "open_popover", "Open QuickShare+ Popover", true, None::<&str>)?;
             let full_item =
                 MenuItem::with_id(app, "open_full", "Open Full Window", true, None::<&str>)?;
+            let send_clip_item = MenuItem::with_id(
+                app,
+                "send_clipboard",
+                "Send Clipboard to Nearby (⌥⌘C)",
+                true,
+                None::<&str>,
+            )?;
             let toggle_item =
                 MenuItem::with_id(app, "toggle_pause", "Pause / Resume Receiving", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit QuickShare+", true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(app)?;
-            let menu = Menu::with_items(app, &[&pop_item, &full_item, &toggle_item, &sep, &quit_item])?;
+            let menu = Menu::with_items(
+                app,
+                &[&pop_item, &full_item, &send_clip_item, &toggle_item, &sep, &quit_item],
+            )?;
 
             let tray = TrayIconBuilder::with_id("main-tray")
                 .icon_templated(tray_icons::idle_icon())
@@ -243,6 +381,13 @@ pub fn run() {
                             let _ = win.show();
                             let _ = win.set_focus();
                         }
+                    }
+                    "send_clipboard" => {
+                        let app_clone = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ =
+                                commands::trigger_quick_send_clipboard(app_clone, None, true).await;
+                        });
                     }
                     "toggle_pause" => {
                         let st = app.state::<AppState>();
@@ -360,6 +505,14 @@ pub fn run() {
                                 last_rendered = key;
                             }
                         }
+                        TrayActivityState::Flash { label } => {
+                            let key = format!("flash:{label}");
+                            if last_rendered != key {
+                                let _ = tray_icon.set_icon_templated(Some(idle_img.clone()));
+                                let _ = tray_icon.set_title(Some(&format!(" {label}")));
+                                last_rendered = key;
+                            }
+                        }
                     }
                 }
             });
@@ -402,6 +555,7 @@ pub fn run() {
             commands::inspect_selection,
             commands::start_send_files,
             commands::start_send_text,
+            commands::quick_send_clipboard,
             commands::cancel_transfer,
             commands::respond_incoming_transfer,
             commands::generate_send_qr,
@@ -428,4 +582,67 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running QuickShare+");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_auto_copy_inbound;
+    use crate::state::AutoCopyMode;
+
+    #[test]
+    fn auto_copy_matrix_respects_trust_and_sensitivity() {
+        // Off never copies
+        assert!(!should_auto_copy_inbound(
+            AutoCopyMode::Off,
+            false,
+            true,
+            true,
+            false
+        ));
+        // TrustedOnly requires trusted or qr_verified
+        assert!(!should_auto_copy_inbound(
+            AutoCopyMode::TrustedOnly,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(should_auto_copy_inbound(
+            AutoCopyMode::TrustedOnly,
+            true,
+            true,
+            false,
+            false
+        ));
+        assert!(should_auto_copy_inbound(
+            AutoCopyMode::TrustedOnly,
+            true,
+            false,
+            true,
+            false
+        ));
+        // Always copies untrusted non-sensitive
+        assert!(should_auto_copy_inbound(
+            AutoCopyMode::Always,
+            true,
+            false,
+            false,
+            false
+        ));
+        // Sensitive text blocked when skip_sensitive = true, allowed when false
+        assert!(!should_auto_copy_inbound(
+            AutoCopyMode::Always,
+            true,
+            true,
+            true,
+            true
+        ));
+        assert!(should_auto_copy_inbound(
+            AutoCopyMode::Always,
+            false,
+            true,
+            true,
+            true
+        ));
+    }
 }

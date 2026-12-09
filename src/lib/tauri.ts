@@ -6,6 +6,7 @@ import type {
   HistoryEntry,
   QrPairingResult,
   QspEvent,
+  QuickClipboardResult,
   RemoteDeviceInfo,
   SendQrSession,
   StagedSelectionInfo,
@@ -38,6 +39,40 @@ export async function listenEvents(cb: (ev: QspEvent) => void): Promise<() => vo
     cb(event.payload);
   });
   return unlisten;
+}
+
+export async function listenSettingsUpdated(cb: (settings: AppSettings) => void): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<AppSettings>("qsp:settings-updated", (event) => cb(event.payload));
+}
+
+export async function listenPrefillText(
+  cb: (payload: { text: string; reason: string }) => void
+): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<{ text: string; reason: string }>("qsp:prefill-text", (event) =>
+    cb(event.payload)
+  );
+}
+
+export async function listenOutboundStarted(
+  cb: (payload: { transferId: string; deviceName: string }) => void
+): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<{ transferId: string; deviceName: string }>("qsp:outbound-started", (event) =>
+    cb(event.payload)
+  );
+}
+
+export async function listenBackendToast(
+  cb: (payload: { message: string; isError: boolean }) => void
+): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<{ message: string; isError: boolean }>("qsp:toast", (event) => cb(event.payload));
 }
 
 export async function listenDragDrop(
@@ -98,6 +133,8 @@ export const api = {
     invoke<string>("start_send_files", { deviceId, paths }),
   startSendText: (deviceId: string, content: string, kind: TextKind) =>
     invoke<string>("start_send_text", { deviceId, content, kind }),
+  quickSendClipboard: (deviceId?: string) =>
+    invoke<QuickClipboardResult>("quick_send_clipboard", { deviceId }),
   cancelTransfer: (transferId: string) =>
     invoke<void>("cancel_transfer", { transferId }),
   respondIncomingTransfer: (
@@ -145,6 +182,10 @@ const mockSettings: AppSettings = {
   notificationsEnabled: true,
   appearance: "system",
   favoriteDeviceIds: ["pix9"],
+  autoCopyClipboard: "trusted_only",
+  skipSensitiveClipboard: true,
+  clipboardShortcutEnabled: true,
+  lastTextTargetId: "pix9",
 };
 
 const mockDevices: RemoteDeviceInfo[] = [
@@ -265,6 +306,14 @@ function mockInvoke<T>(cmd: string, args?: Record<string, unknown>): T {
       ] as T;
     case "update_settings":
       return (args?.settings ?? mockSettings) as T;
+    case "quick_send_clipboard":
+      return {
+        status: "sent",
+        transferId: "mock-clip-1",
+        deviceName: "Pixel 9 Pro",
+        text: "https://quickshare.google",
+        message: "Sending clipboard to Pixel 9 Pro",
+      } as T;
     case "get_history":
       return mockHistory as T;
     default:

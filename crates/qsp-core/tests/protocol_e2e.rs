@@ -342,6 +342,9 @@ async fn test_e2e_loopback_native_url_and_qr_auto_accept() {
 
     assert_eq!(completed.text_content.as_deref(), Some(url_str.as_str()));
     assert_eq!(completed.text_kind, Some(TextKind::Url));
+    assert!(!completed.text_is_sensitive);
+    assert!(completed.qr_verified);
+    assert!(!completed.auto_copied);
     assert!(completed.peer_fingerprint.starts_with("qr:"));
 
     sender.shutdown();

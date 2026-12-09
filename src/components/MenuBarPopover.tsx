@@ -29,6 +29,7 @@ import { api, readClipboardText, writeClipboardText } from "../lib/tauri";
 import type {
   AppearanceMode,
   AppSettings,
+  AutoCopyMode,
   DoctorReport,
   HistoryEntry,
   QrPairingResult,
@@ -60,6 +61,7 @@ interface MenuBarPopoverProps {
   incomingRequests: TransferRequest[];
   inboundProgress: Record<string, TransferProgress>;
   stagedSelection: StagedSelectionInfo | null;
+  prefillText: { text: string; nonce: number } | null;
   activeOutbound: {
     transferId: string;
     deviceName: string;
@@ -80,6 +82,7 @@ interface MenuBarPopoverProps {
   onClearStaged: () => void;
   onSendFiles: (deviceId: string) => void;
   onSendText: (deviceId: string, content: string, kind: TextKind) => void;
+  onQuickSendClipboard: (deviceId?: string) => void;
   onCancelTransfer: (transferId: string) => void;
   onToggleFavorite: (deviceId: string) => void;
   onOpenSendQr: () => void;
@@ -99,6 +102,7 @@ export function MenuBarPopover({
   incomingRequests,
   inboundProgress,
   stagedSelection,
+  prefillText,
   activeOutbound,
   pairedQr,
   isDraggingFiles,
@@ -113,6 +117,7 @@ export function MenuBarPopover({
   onClearStaged,
   onSendFiles,
   onSendText,
+  onQuickSendClipboard,
   onCancelTransfer,
   onToggleFavorite,
   onOpenSendQr,
@@ -151,6 +156,15 @@ export function MenuBarPopover({
       setSendMode("files");
     }
   }, [stagedSelection]);
+
+  useEffect(() => {
+    if (prefillText) {
+      setShowSettings(false);
+      setTab("send");
+      setSendMode("text");
+      setTextDraft(prefillText.text);
+    }
+  }, [prefillText]);
 
   const scanUsb = async () => {
     setUsbBusy(true);
@@ -428,6 +442,47 @@ export function MenuBarPopover({
                   </div>
                 </div>
 
+                <div className="cu-group divide-y divide-[var(--border-hairline)] text-[12.5px]">
+                  <div className="px-3 py-2 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-tertiary)]">
+                    Instant Clipboard
+                  </div>
+                  <div className="p-2.5 space-y-1.5">
+                    <div className="text-[11.5px] font-medium px-0.5">
+                      Auto-copy Received Text
+                    </div>
+                    <CupertinoSegmented<AutoCopyMode>
+                      compact
+                      value={settings.autoCopyClipboard}
+                      onChange={(autoCopyClipboard) =>
+                        onSaveSettings({ ...settings, autoCopyClipboard })
+                      }
+                      options={[
+                        { id: "trusted_only", label: "Trusted" },
+                        { id: "always", label: "Always" },
+                        { id: "off", label: "Off" },
+                      ]}
+                    />
+                  </div>
+                  <div className="px-3 py-2.5 flex items-center justify-between">
+                    <span>Skip Sensitive Text</span>
+                    <CupertinoSwitch
+                      checked={settings.skipSensitiveClipboard}
+                      onChange={(v) =>
+                        onSaveSettings({ ...settings, skipSensitiveClipboard: v })
+                      }
+                    />
+                  </div>
+                  <div className="px-3 py-2.5 flex items-center justify-between">
+                    <span>Send Clipboard (⌥⌘C)</span>
+                    <CupertinoSwitch
+                      checked={settings.clipboardShortcutEnabled}
+                      onChange={(v) =>
+                        onSaveSettings({ ...settings, clipboardShortcutEnabled: v })
+                      }
+                    />
+                  </div>
+                </div>
+
                 <div className="cu-group p-2.5 space-y-2">
                   <div className="text-[11px] font-medium text-[var(--text-secondary)] px-0.5">
                     Appearance
@@ -598,6 +653,21 @@ export function MenuBarPopover({
             {/* Grouped Action Rows */}
             <div className="cu-group divide-y divide-[var(--border-hairline)] text-[12.5px]">
               <button
+                onClick={() => onQuickSendClipboard()}
+                className="w-full px-3.5 py-2.5 flex items-center justify-between hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+              >
+                <span className="flex items-center gap-2.5 font-medium">
+                  <ClipboardPaste className="w-4 h-4 text-[var(--accent)]" />
+                  Send Clipboard
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <kbd className="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[10.5px] font-medium text-[var(--text-secondary)]">
+                    ⌥⌘C
+                  </kbd>
+                  <ChevronRight className="w-3.5 h-3.5 text-[var(--text-tertiary)]" />
+                </span>
+              </button>
+              <button
                 onClick={pairedQr ? onClearReceiveQr : onOpenReceiveQr}
                 className="w-full px-3.5 py-2.5 flex items-center justify-between hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
               >
@@ -689,15 +759,20 @@ export function MenuBarPopover({
                   />
                   <div className="flex items-center justify-between text-[11px] text-[var(--text-secondary)]">
                     <span>{detectedKind === "url" ? "Link detected" : "Plain text"}</span>
-                    <button
-                      onClick={async () => {
-                        const t = await readClipboardText();
-                        if (t) setTextDraft(t);
-                      }}
-                      className="flex items-center gap-1 text-[var(--accent)] font-medium cursor-pointer"
-                    >
-                      <ClipboardPaste className="w-3 h-3" /> Paste
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <kbd className="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[10px] font-medium text-[var(--text-tertiary)]">
+                        ⌥⌘C
+                      </kbd>
+                      <button
+                        onClick={async () => {
+                          const t = await readClipboardText();
+                          if (t) setTextDraft(t);
+                        }}
+                        className="flex items-center gap-1 text-[var(--accent)] font-medium cursor-pointer"
+                      >
+                        <ClipboardPaste className="w-3 h-3" /> Paste
+                      </button>
+                    </div>
                   </div>
                 </div>
               )}
@@ -912,8 +987,15 @@ export function MenuBarPopover({
                         )}
                       </div>
                       <div className="min-w-0">
-                        <div className="text-[12.5px] font-medium truncate">
-                          {h.textContent ?? (h.fileNames.join(", ") || "Transfer")}
+                        <div className="text-[12.5px] font-medium truncate flex items-center gap-1.5">
+                          <span className="truncate">
+                            {h.textContent ?? (h.fileNames.join(", ") || "Transfer")}
+                          </span>
+                          {h.autoCopied && (
+                            <span className="px-1.5 py-0.5 rounded bg-[var(--green)]/15 text-[var(--green)] text-[9.5px] font-semibold shrink-0">
+                              Auto-copied
+                            </span>
+                          )}
                         </div>
                         <div className="text-[10.5px] text-[var(--text-tertiary)] truncate tabular-nums">
                           {h.deviceName} · {formatBytes(h.totalBytes)} · {formatRelativeTime(h.timestamp)}

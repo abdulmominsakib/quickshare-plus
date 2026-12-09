@@ -483,6 +483,7 @@ where
             .text_title
             .clone()
             .unwrap_or_else(|| "Shared text".to_string());
+        let is_sensitive = tm.is_sensitive_text.unwrap_or(false);
         total_bytes = size as u64;
         text_meta_info = Some((
             pid,
@@ -490,6 +491,7 @@ where
                 kind,
                 title,
                 size: total_bytes,
+                is_sensitive,
             },
         ));
     }
@@ -891,6 +893,11 @@ where
         None => (None, None),
     };
 
+    let text_is_sensitive = text_meta_info
+        .as_ref()
+        .map(|(_, t)| t.is_sensitive)
+        .unwrap_or(false);
+
     let _ = event_tx.send(QspEvent::TransferCompleted {
         completed: CompletedTransfer {
             transfer_id: transfer_id.to_string(),
@@ -900,6 +907,9 @@ where
             saved_paths,
             text_content,
             text_kind,
+            text_is_sensitive,
+            qr_verified,
+            auto_copied: false,
             total_bytes: total_received,
             average_bps: avg_bps,
             duration_ms: elapsed_ms,

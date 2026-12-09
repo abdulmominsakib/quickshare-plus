@@ -70,6 +70,8 @@ pub struct IncomingTextMeta {
     pub kind: TextKind,
     pub title: String,
     pub size: u64,
+    #[serde(default)]
+    pub is_sensitive: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,6 +120,12 @@ pub struct CompletedTransfer {
     pub saved_paths: Vec<PathBuf>,
     pub text_content: Option<String>,
     pub text_kind: Option<TextKind>,
+    #[serde(default)]
+    pub text_is_sensitive: bool,
+    #[serde(default)]
+    pub qr_verified: bool,
+    #[serde(default)]
+    pub auto_copied: bool,
     pub total_bytes: u64,
     pub average_bps: u64,
     pub duration_ms: u64,

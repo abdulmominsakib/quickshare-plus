@@ -1,6 +1,7 @@
 export type DeviceType = "unknown" | "phone" | "tablet" | "laptop";
 export type VisibilityMode = "everyone" | "trusted_only" | "paused";
 export type AppearanceMode = "system" | "light" | "dark";
+export type AutoCopyMode = "trusted_only" | "always" | "off";
 export type TextKind = "plain" | "url" | "address" | "phone_number";
 export type TransferDirection = "inbound" | "outbound";
 
@@ -10,7 +11,8 @@ export type TrayActivityState =
   | { kind: "discovering"; label: string }
   | { kind: "pending_incoming"; count: number }
   | { kind: "transferring"; percent: number; label: string }
-  | { kind: "usb_busy"; label: string };
+  | { kind: "usb_busy"; label: string }
+  | { kind: "flash"; label: string };
 
 export interface RemoteDeviceInfo {
   id: string;
@@ -33,6 +35,7 @@ export interface IncomingTextMeta {
   kind: TextKind;
   title: string;
   size: number;
+  isSensitive?: boolean;
 }
 
 export interface TransferRequest {
@@ -68,6 +71,9 @@ export interface CompletedTransfer {
   savedPaths: string[];
   textContent?: string | null;
   textKind?: TextKind | null;
+  textIsSensitive?: boolean;
+  qrVerified?: boolean;
+  autoCopied?: boolean;
   totalBytes: number;
   averageBps: number;
   durationMs: number;
@@ -90,6 +96,7 @@ export interface HistoryEntry {
   savedPaths: string[];
   textContent?: string | null;
   textKind?: TextKind | null;
+  autoCopied?: boolean;
   totalBytes: number;
   averageBps: number;
   durationMs: number;
@@ -106,6 +113,18 @@ export interface AppSettings {
   notificationsEnabled: boolean;
   appearance: AppearanceMode;
   favoriteDeviceIds: string[];
+  autoCopyClipboard: AutoCopyMode;
+  skipSensitiveClipboard: boolean;
+  clipboardShortcutEnabled: boolean;
+  lastTextTargetId?: string | null;
+}
+
+export interface QuickClipboardResult {
+  status: "sent" | "needs_target" | "no_devices" | "empty";
+  transferId?: string | null;
+  deviceName?: string | null;
+  text?: string | null;
+  message: string;
 }
 
 export interface AppStateSnapshot {

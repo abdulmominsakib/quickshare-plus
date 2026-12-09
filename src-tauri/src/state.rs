@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::RwLock;
 
 use chrono::Utc;
@@ -18,6 +18,22 @@ pub enum AppearanceMode {
     Dark,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoCopyMode {
+    TrustedOnly,
+    Always,
+    Off,
+}
+
+fn default_auto_copy_mode() -> AutoCopyMode {
+    AutoCopyMode::TrustedOnly
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TrayActivityState {
@@ -27,6 +43,7 @@ pub enum TrayActivityState {
     PendingIncoming { count: usize },
     Transferring { percent: u8, label: String },
     UsbBusy { label: String },
+    Flash { label: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,6 +57,14 @@ pub struct AppSettings {
     pub notifications_enabled: bool,
     pub appearance: AppearanceMode,
     pub favorite_device_ids: Vec<String>,
+    #[serde(default = "default_auto_copy_mode")]
+    pub auto_copy_clipboard: AutoCopyMode,
+    #[serde(default = "default_true")]
+    pub skip_sensitive_clipboard: bool,
+    #[serde(default = "default_true")]
+    pub clipboard_shortcut_enabled: bool,
+    #[serde(default)]
+    pub last_text_target_id: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -54,6 +79,10 @@ impl Default for AppSettings {
             notifications_enabled: true,
             appearance: AppearanceMode::System,
             favorite_device_ids: Vec::new(),
+            auto_copy_clipboard: AutoCopyMode::TrustedOnly,
+            skip_sensitive_clipboard: true,
+            clipboard_shortcut_enabled: true,
+            last_text_target_id: None,
         }
     }
 }
@@ -69,6 +98,8 @@ pub struct HistoryEntry {
     pub saved_paths: Vec<PathBuf>,
     pub text_content: Option<String>,
     pub text_kind: Option<TextKind>,
+    #[serde(default)]
+    pub auto_copied: bool,
     pub total_bytes: u64,
     pub average_bps: u64,
     pub duration_ms: u64,
@@ -95,6 +126,7 @@ impl From<&CompletedTransfer> for HistoryEntry {
             saved_paths: c.saved_paths.clone(),
             text_content: c.text_content.clone(),
             text_kind: c.text_kind,
+            auto_copied: c.auto_copied,
             total_bytes: c.total_bytes,
             average_bps: c.average_bps,
             duration_ms: c.duration_ms,
@@ -121,6 +153,7 @@ pub struct AppState {
     pub trusted_devices: RwLock<Vec<TrustedDevice>>,
     pub history: RwLock<Vec<HistoryEntry>>,
     pub tray_state: RwLock<TrayActivityState>,
+    pub tray_flash_gen: AtomicU64,
     pub suppress_popover_blur: AtomicBool,
 }
 
@@ -195,4 +228,28 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Option<T
 fn write_json<T: Serialize>(path: &std::path::Path, val: &T) -> std::io::Result<()> {
     let json = serde_json::to_vec_pretty(val)?;
     std::fs::write(path, json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_settings_json_deserializes_with_clipboard_defaults() {
+        let legacy = r#"{
+            "deviceName": "My Mac",
+            "downloadDir": "/tmp/qsp",
+            "visibility": "everyone",
+            "autoAcceptTrusted": true,
+            "autoAcceptQr": true,
+            "notificationsEnabled": true,
+            "appearance": "system",
+            "favoriteDeviceIds": ["dev1"]
+        }"#;
+        let parsed: AppSettings = serde_json::from_str(legacy).expect("legacy settings deserialize");
+        assert_eq!(parsed.auto_copy_clipboard, AutoCopyMode::TrustedOnly);
+        assert!(parsed.skip_sensitive_clipboard);
+        assert!(parsed.clipboard_shortcut_enabled);
+        assert_eq!(parsed.last_text_target_id, None);
+    }
 }

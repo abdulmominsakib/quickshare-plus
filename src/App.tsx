@@ -11,7 +11,17 @@ import { SendView } from "./components/SendView";
 import { type NavTab, Sidebar } from "./components/Sidebar";
 import { UsbView } from "./components/UsbView";
 import { formatBytes, formatSpeed } from "./lib/format";
-import { api, isTauri, listenDragDrop, listenEvents, writeClipboardText } from "./lib/tauri";
+import {
+  api,
+  isTauri,
+  listenBackendToast,
+  listenDragDrop,
+  listenEvents,
+  listenOutboundStarted,
+  listenPrefillText,
+  listenSettingsUpdated,
+  writeClipboardText,
+} from "./lib/tauri";
 import type {
   AppSettings,
   HistoryEntry,
@@ -32,6 +42,7 @@ interface ToastItem {
   isError?: boolean;
   textContent?: string;
   isUrl?: boolean;
+  autoCopied?: boolean;
 }
 
 type PreviewMenuBarMode = "idle" | "scanning" | "transferring" | "incoming";
@@ -63,6 +74,10 @@ export function App() {
     notificationsEnabled: true,
     appearance: "system",
     favoriteDeviceIds: [],
+    autoCopyClipboard: "trusted_only",
+    skipSensitiveClipboard: true,
+    clipboardShortcutEnabled: true,
+    lastTextTargetId: null,
   });
   const [listenPort, setListenPort] = useState(0);
   const [trustedDevices, setTrustedDevices] = useState<TrustedDevice[]>([]);
@@ -86,10 +101,15 @@ export function App() {
   const [receiveQrModal, setReceiveQrModal] = useState(false);
   const [pairedQr, setPairedQr] = useState<QrPairingResult | null>(null);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const [prefillText, setPrefillText] = useState<{ text: string; nonce: number } | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const notify = useCallback(
-    (message: string, isError = false, extra?: { textContent?: string; isUrl?: boolean }) => {
+    (
+      message: string,
+      isError = false,
+      extra?: { textContent?: string; isUrl?: boolean; autoCopied?: boolean }
+    ) => {
       const id = Date.now() + Math.random();
       setToasts((prev) => [...prev.slice(-2), { id, message, isError, ...extra }]);
       setTimeout(() => {
@@ -190,9 +210,15 @@ export function App() {
               return next;
             });
             if (ev.completed.textContent) {
-              notify(`Received from ${ev.completed.deviceName}`, false, {
+              const title = ev.completed.autoCopied
+                ? `Copied from ${ev.completed.deviceName}`
+                : ev.completed.textIsSensitive
+                ? `Sensitive text from ${ev.completed.deviceName} (not auto-copied)`
+                : `Received from ${ev.completed.deviceName}`;
+              notify(title, false, {
                 textContent: ev.completed.textContent,
                 isUrl: ev.completed.textKind === "url",
+                autoCopied: ev.completed.autoCopied,
               });
             } else {
               notify(
@@ -234,6 +260,51 @@ export function App() {
       unlisten = fn;
     });
     return () => unlisten?.();
+  }, [notify]);
+
+  useEffect(() => {
+    let disposed = { current: false };
+    const cleanups: Array<() => void> = [];
+    const reg = (p: Promise<() => void>) => {
+      p.then((fn) => {
+        if (disposed.current) fn();
+        else cleanups.push(fn);
+      });
+    };
+    reg(listenSettingsUpdated((next) => setSettings(next)));
+    reg(
+      listenPrefillText((payload) => {
+        setPrefillText({ text: payload.text, nonce: Date.now() });
+        setActiveTab("send");
+        notify(
+          payload.reason === "no_devices"
+            ? "No nearby devices found — open Quick Share on your phone"
+            : "Select a device to send your clipboard"
+        );
+      })
+    );
+    reg(
+      listenOutboundStarted((payload) => {
+        setActiveOutbound((prev) =>
+          prev && prev.transferId === payload.transferId
+            ? prev
+            : {
+                transferId: payload.transferId,
+                deviceName: payload.deviceName,
+                speedHistory: [],
+              }
+        );
+      })
+    );
+    reg(
+      listenBackendToast((payload) => {
+        notify(payload.message, payload.isError);
+      })
+    );
+    return () => {
+      disposed.current = true;
+      cleanups.forEach((fn) => fn());
+    };
   }, [notify]);
 
   const stagePaths = useCallback(
@@ -348,6 +419,37 @@ export function App() {
     }
   };
 
+  const handleQuickSendClipboard = useCallback(
+    async (deviceId?: string) => {
+      try {
+        const res = await api.quickSendClipboard(deviceId);
+        if (res.status === "sent" && res.transferId) {
+          const tid = res.transferId;
+          setActiveOutbound((prev) =>
+            prev && prev.transferId === tid
+              ? prev
+              : {
+                  transferId: tid,
+                  deviceName: res.deviceName ?? "Device",
+                  speedHistory: [],
+                }
+          );
+        } else if (res.status === "empty") {
+          notify(res.message, true);
+        } else if (res.status === "no_devices" || res.status === "needs_target") {
+          if (res.text) {
+            setPrefillText({ text: res.text, nonce: Date.now() });
+            setActiveTab("send");
+          }
+          notify(res.message);
+        }
+      } catch (err) {
+        notify(String(err), true);
+      }
+    },
+    [notify]
+  );
+
   const handleToggleFavorite = (deviceId: string) => {
     const exists = settings.favoriteDeviceIds.includes(deviceId);
     const favoriteDeviceIds = exists
@@ -432,6 +534,7 @@ export function App() {
       incomingRequests={effectiveIncomingRequests}
       inboundProgress={inboundProgress}
       stagedSelection={stagedSelection}
+      prefillText={prefillText}
       activeOutbound={effectiveOutbound}
       pairedQr={pairedQr}
       isDraggingFiles={isDraggingFiles}
@@ -455,6 +558,7 @@ export function App() {
       onClearStaged={() => setStagedSelection(null)}
       onSendFiles={handleSendFiles}
       onSendText={handleSendText}
+      onQuickSendClipboard={handleQuickSendClipboard}
       onCancelTransfer={(tid) => api.cancelTransfer(tid).catch(() => {})}
       onToggleFavorite={handleToggleFavorite}
       onOpenSendQr={handleOpenSendQr}
@@ -514,6 +618,7 @@ export function App() {
             onToggleFavorite={handleToggleFavorite}
             onRefreshDevices={handleRefreshDevices}
             stagedSelection={stagedSelection}
+            prefillText={prefillText}
             onPickFiles={async () => {
               const p = await api.pickFiles();
               await stagePaths(p);
@@ -525,6 +630,7 @@ export function App() {
             onClearStaged={() => setStagedSelection(null)}
             onSendFiles={handleSendFiles}
             onSendText={handleSendText}
+            onQuickSendClipboard={handleQuickSendClipboard}
             activeOutbound={activeOutbound}
             onCancelTransfer={(tid) => api.cancelTransfer(tid).catch(() => {})}
             onOpenSendQr={handleOpenSendQr}
@@ -702,8 +808,15 @@ function ToastStack({
           className="cu-elevated rounded-xl px-3.5 py-2.5 flex items-start justify-between gap-2.5 text-[12px]"
         >
           <div className="min-w-0 space-y-1">
-            <div className={t.isError ? "text-[var(--red)] font-medium" : "text-[var(--text-primary)] font-medium"}>
-              {t.message}
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className={t.isError ? "text-[var(--red)] font-medium" : "text-[var(--text-primary)] font-medium"}>
+                {t.message}
+              </span>
+              {t.autoCopied && (
+                <span className="px-1.5 py-0.5 rounded bg-[var(--green)]/15 text-[var(--green)] text-[10px] font-semibold">
+                  Copied
+                </span>
+              )}
             </div>
             {t.textContent && (
               <div className="space-y-1">

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   ClipboardPaste,
   FilePlus2,
@@ -28,11 +28,13 @@ interface SendViewProps {
   onToggleFavorite: (deviceId: string) => void;
   onRefreshDevices: () => void;
   stagedSelection: StagedSelectionInfo | null;
+  prefillText: { text: string; nonce: number } | null;
   onPickFiles: () => void;
   onPickFolders: () => void;
   onClearStaged: () => void;
   onSendFiles: (deviceId: string) => void;
   onSendText: (deviceId: string, content: string, kind: TextKind) => void;
+  onQuickSendClipboard: (deviceId?: string) => void;
   activeOutbound: {
     transferId: string;
     deviceName: string;
@@ -51,11 +53,13 @@ export function SendView({
   onToggleFavorite,
   onRefreshDevices,
   stagedSelection,
+  prefillText,
   onPickFiles,
   onPickFolders,
   onClearStaged,
   onSendFiles,
   onSendText,
+  onQuickSendClipboard,
   activeOutbound,
   onCancelTransfer,
   onOpenSendQr,
@@ -64,6 +68,13 @@ export function SendView({
   const [composerMode, setComposerMode] = useState<"files" | "text">("files");
   const [textDraft, setTextDraft] = useState("");
   const [refreshing, setRefreshing] = useState(false);
+
+  useEffect(() => {
+    if (prefillText) {
+      setComposerMode("text");
+      setTextDraft(prefillText.text);
+    }
+  }, [prefillText]);
 
   const detectedTextKind: TextKind = useMemo(() => {
     const t = textDraft.trim();
@@ -136,6 +147,18 @@ export function SendView({
         </div>
 
         <div className="flex items-center gap-2">
+          <button
+            onClick={() => onQuickSendClipboard()}
+            className="px-3 py-1.5 rounded-full bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] border border-[var(--border-hairline)] text-[12px] font-medium text-[var(--text-primary)] flex items-center gap-1.5 cursor-pointer"
+            title="Send current macOS clipboard (⌥⌘C)"
+          >
+            <ClipboardPaste className="w-3.5 h-3.5 text-[var(--accent)]" />
+            Send Clipboard
+            <kbd className="px-1 py-0.5 rounded bg-[var(--bg-subtle)] text-[10px] text-[var(--text-secondary)]">
+              ⌥⌘C
+            </kbd>
+          </button>
+
           <button
             onClick={onOpenSendQr}
             className="px-3 py-1.5 rounded-full bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] border border-[var(--border-hairline)] text-[12px] font-medium text-[var(--text-primary)] flex items-center gap-1.5 cursor-pointer"

@@ -153,6 +153,11 @@ export function ActivityView({ history, onClearHistory, onNotify }: ActivityView
                           ? item.fileNames.join(", ")
                           : "Transfer"}
                       </span>
+                      {item.autoCopied && (
+                        <span className="px-1.5 py-0.5 rounded bg-[var(--green)]/15 text-[var(--green)] text-[10px] font-semibold shrink-0">
+                          Auto-copied
+                        </span>
+                      )}
                     </div>
                     <div className="text-[12px] text-[var(--text-secondary)] tabular-nums mt-0.5">
                       {item.direction === "inbound"
