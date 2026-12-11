@@ -42,16 +42,21 @@ pub fn run() {
         )
         .try_init();
 
-    let result = tauri::Builder::default()
+    let launched_in_background = std::env::args().any(|a| a == "--background");
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.activate_ignoring_other_apps(!launched_in_background);
+
+    let result = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            None,
+            Some(vec!["--background"]),
         ))
-        .setup(|app| {
+        .setup(move |app| {
             let data_dir = app
                 .path()
                 .app_data_dir()
@@ -61,6 +66,7 @@ pub fn run() {
             let trusted_fps: HashSet<String> =
                 trusted.iter().map(|t| t.fingerprint.clone()).collect();
             let initial_shortcut_enabled = settings.clipboard_shortcut_enabled;
+            let initial_show_in_dock = settings.show_in_dock;
 
             let mgr_cfg = ManagerConfig {
                 device_name: settings.device_name.clone(),
@@ -149,15 +155,7 @@ pub fn run() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "open_popover" => popover::show_popover(app),
-                    "open_full" => {
-                        if let Some(pop) = app.get_webview_window("popover") {
-                            let _ = pop.hide();
-                        }
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.show();
-                            let _ = win.set_focus();
-                        }
-                    }
+                    "open_full" => commands::show_full_window(app),
                     "send_clipboard" => {
                         let app_clone = app.clone();
                         tauri::async_runtime::spawn(async move {
@@ -204,12 +202,57 @@ pub fn run() {
 
             tray::spawn_driver(app.handle().clone(), tray.id().clone());
 
+            #[cfg(all(target_os = "macos", not(debug_assertions)))]
+            {
+                use tauri_plugin_autostart::ManagerExt;
+                let in_applications = std::env::current_exe()
+                    .ok()
+                    .is_some_and(|p| p.starts_with("/Applications/"));
+                if in_applications {
+                    if let Some(home) = std::env::var_os("HOME") {
+                        let plist = std::path::PathBuf::from(home)
+                            .join("Library/LaunchAgents")
+                            .join(format!("{}.plist", app.package_info().name));
+                        if let Ok(contents) = std::fs::read_to_string(&plist) {
+                            if !contents.contains("<string>--background</string>") {
+                                let _ = app.autolaunch().enable();
+                            }
+                        }
+                    }
+                }
+            }
+
+            #[cfg(target_os = "macos")]
+            if launched_in_background {
+                let policy = if initial_show_in_dock {
+                    tauri::ActivationPolicy::Regular
+                } else {
+                    tauri::ActivationPolicy::Accessory
+                };
+                app.set_activation_policy(policy);
+            }
+
+            if !launched_in_background {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
+            }
+
             Ok(())
         })
         .on_window_event(|window, event| match (window.label(), event) {
             ("main", WindowEvent::CloseRequested { api, .. }) => {
                 let _ = window.hide();
                 api.prevent_close();
+                #[cfg(target_os = "macos")]
+                {
+                    let app = window.app_handle();
+                    let show_in_dock = app.state::<AppState>().settings.read_safe().show_in_dock;
+                    if !show_in_dock {
+                        let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                    }
+                }
             }
             ("popover", WindowEvent::Focused(false)) => {
                 let st = window.app_handle().state::<AppState>();
@@ -229,6 +272,7 @@ pub fn run() {
             commands::get_app_state,
             commands::set_tray_activity,
             commands::preview_sound,
+            commands::play_sound,
             commands::open_full_window,
             commands::hide_popover,
             commands::update_settings,
@@ -246,7 +290,6 @@ pub fn run() {
             commands::pair_receive_qr,
             commands::clear_receive_qr,
             commands::list_trusted_devices,
-            commands::trust_device,
             commands::remove_trusted_device,
             commands::get_history,
             commands::clear_history,
@@ -271,8 +314,15 @@ pub fn run() {
             app.run(|app, event| {
                 // Cmd-Q, logout etc. bypass the tray "quit" item; still send the mDNS
                 // goodbye so we don't linger as a ghost device for other peers.
-                if let RunEvent::Exit = event {
-                    app.state::<AppState>().manager.shutdown();
+                match event {
+                    RunEvent::Exit => {
+                        app.state::<AppState>().manager.shutdown();
+                    }
+                    #[cfg(target_os = "macos")]
+                    RunEvent::Reopen { .. } => {
+                        commands::show_full_window(app);
+                    }
+                    _ => {}
                 }
             })
         });

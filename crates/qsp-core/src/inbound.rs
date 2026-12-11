@@ -145,13 +145,23 @@ pub async fn run_inbound_session(
             }
         });
 
+    let announced_name = ep_info
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let stable_device_fp = announced_name
+        .as_deref()
+        .and_then(|n| crate::crypto::device_fingerprint(n, ep_info.device_type));
+
     let mut remote_device = RemoteDeviceInfo {
         id: conn_req
             .endpoint_id
             .clone()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| peer_addr.ip().to_string()),
-        name: ep_info.name.unwrap_or_else(|| "Nearby Device".to_string()),
+        name: announced_name.unwrap_or_else(|| "Nearby Device".to_string()),
         device_type: ep_info.device_type,
         addresses: vec![peer_addr],
         port: peer_addr.port(),
@@ -195,7 +205,10 @@ pub async fn run_inbound_session(
     };
 
     let keys = server_hs.finish(&client_finish_raw)?;
-    let mut peer_fingerprint = keys.peer_fingerprint.clone();
+    let mut peer_fingerprint = stable_device_fp
+        .clone()
+        .unwrap_or_else(|| keys.peer_fingerprint.clone());
+    remote_device.fingerprint = Some(peer_fingerprint.clone());
 
     // 4. Wait for peer ConnectionResponse if not received early. Keep-alives and
     // unrelated frames are skipped (bounded by the overall handshake deadline).
@@ -283,6 +296,7 @@ pub async fn run_inbound_session(
         &keys.auth_string,
         &keys.pin_code,
         &mut peer_fingerprint,
+        stable_device_fp.as_deref(),
         &mut remote_device,
         &transfer_id,
         &config,
@@ -316,6 +330,7 @@ async fn run_encrypted_inbound<F, Fut>(
     auth_string: &[u8; 32],
     pin_code: &str,
     peer_fingerprint: &mut String,
+    stable_device_fp: Option<&str>,
     remote_device: &mut RemoteDeviceInfo,
     transfer_id: &str,
     config: &InboundConfig,
@@ -531,7 +546,8 @@ where
         ));
     }
 
-    let is_trusted = config.trusted_fingerprints.contains(peer_fingerprint);
+    let is_trusted = config.trusted_fingerprints.contains(peer_fingerprint.as_str())
+        || stable_device_fp.is_some_and(|fp| config.trusted_fingerprints.contains(fp));
     if config.visibility == VisibilityMode::Paused {
         send_response(send_encrypted, SharingStatus::Reject).await?;
         return Err(QspError::ReceivingPaused);

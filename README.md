@@ -18,7 +18,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/abdulmominsakib/quickshare-plus/releases/latest"><strong>Download v1.2.0 (.dmg)</strong></a>
+    <a href="https://github.com/abdulmominsakib/quickshare-plus/releases/latest"><strong>Download v1.4.0 (.dmg)</strong></a>
     &nbsp;·&nbsp;
     <a href="#features">Features</a>
     &nbsp;·&nbsp;
@@ -84,7 +84,7 @@
 
 ## Installation
 
-1. Download the signed and Apple-notarized DMG from the [**Latest Release**](https://github.com/abdulmominsakib/quickshare-plus/releases/latest) (`QuickShare+_1.2.0_aarch64.dmg`).
+1. Download the signed and Apple-notarized DMG from the [**Latest Release**](https://github.com/abdulmominsakib/quickshare-plus/releases/latest) (`QuickShare+_1.4.0_aarch64.dmg`).
 2. Open the `.dmg` and drag **QuickShare+** into your **Applications** folder.
 3. Launch **QuickShare+** and allow **Local Network** access when prompted so mDNS discovery and LAN transfers can operate.
 

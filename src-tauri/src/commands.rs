@@ -274,19 +274,85 @@ pub fn preview_sound(app: AppHandle, name: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn play_sound(app: AppHandle, name: String) {
+    crate::sounds::play(&app, &name);
+}
+
+#[tauri::command]
 pub fn set_tray_activity(state: State<'_, AppState>, activity: TrayActivityState) {
     state.set_tray_state(activity);
 }
 
+pub fn show_full_window(app: &AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let app = &handle;
+        let suppress_blur = app
+            .state::<AppState>()
+            .suppress_popover_blur
+            .load(Ordering::SeqCst);
+        if !suppress_blur {
+            if let Some(pop) = app.get_webview_window("popover") {
+                let _ = pop.hide();
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
+            let _ = app.show();
+        }
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.unminimize();
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+pub fn sync_dock_policy(app: &AppHandle, show_in_dock: bool) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let main_active = handle
+            .get_webview_window("main")
+            .map(|w| w.is_visible().unwrap_or(false) || w.is_minimized().unwrap_or(false))
+            .unwrap_or(false);
+        let policy = if show_in_dock || main_active {
+            tauri::ActivationPolicy::Regular
+        } else {
+            tauri::ActivationPolicy::Accessory
+        };
+        let pop_visible = handle
+            .get_webview_window("popover")
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(false);
+        let guarded = pop_visible
+            && matches!(policy, tauri::ActivationPolicy::Accessory)
+            && handle
+                .state::<AppState>()
+                .suppress_popover_blur
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok();
+        let _ = handle.set_activation_policy(policy);
+        if guarded {
+            if let Some(pop) = handle.get_webview_window("popover") {
+                let _ = pop.set_focus();
+            }
+            let reset_handle = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                reset_handle
+                    .state::<AppState>()
+                    .suppress_popover_blur
+                    .store(false, Ordering::SeqCst);
+            });
+        }
+    });
+}
+
 #[tauri::command]
 pub fn open_full_window(app: AppHandle) {
-    if let Some(pop) = app.get_webview_window("popover") {
-        let _ = pop.hide();
-    }
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.show();
-        let _ = win.set_focus();
-    }
+    show_full_window(&app);
 }
 
 #[tauri::command]
@@ -328,6 +394,10 @@ pub fn update_settings(
     }
     if settings.clipboard_shortcut_enabled != old.clipboard_shortcut_enabled {
         sync_clipboard_shortcut(&app, settings.clipboard_shortcut_enabled);
+    }
+    #[cfg(target_os = "macos")]
+    if settings.show_in_dock != old.show_in_dock {
+        sync_dock_policy(&app, settings.show_in_dock);
     }
     *state.settings.write_safe() = settings.clone();
     state.save_settings();
@@ -474,6 +544,7 @@ pub async fn cancel_transfer(state: State<'_, AppState>, transfer_id: String) ->
 
 #[tauri::command]
 pub async fn respond_incoming_transfer(
+    app: AppHandle,
     state: State<'_, AppState>,
     transfer_id: String,
     accepted: bool,
@@ -481,7 +552,7 @@ pub async fn respond_incoming_transfer(
 ) -> Result<(), String> {
     if accepted {
         if let Some(peer) = trust_peer {
-            add_trusted_inner(&state, peer);
+            add_trusted_inner(&app, &state, peer);
         }
     }
     let res = state
@@ -530,10 +601,20 @@ pub fn clear_receive_qr(state: State<'_, AppState>) -> Result<(), String> {
         .map_err(|e| e.user_message())
 }
 
-fn add_trusted_inner(state: &AppState, args: TrustDeviceArgs) {
-    {
+pub(crate) fn is_persistable_trust_fingerprint(fp: &str) -> bool {
+    fp.starts_with("dev:") && fp.len() > 4
+}
+
+fn add_trusted_inner(app: &AppHandle, state: &AppState, args: TrustDeviceArgs) {
+    if !is_persistable_trust_fingerprint(&args.fingerprint) {
+        return;
+    }
+    let snapshot = {
         let mut list = state.trusted_devices.write_safe();
-        if !list.iter().any(|d| d.fingerprint == args.fingerprint) {
+        if let Some(existing) = list.iter_mut().find(|d| d.fingerprint == args.fingerprint) {
+            existing.name = args.name;
+            existing.device_type = args.device_type;
+        } else {
             list.push(TrustedDevice {
                 fingerprint: args.fingerprint,
                 name: args.name,
@@ -541,9 +622,11 @@ fn add_trusted_inner(state: &AppState, args: TrustDeviceArgs) {
                 added_at: Utc::now().to_rfc3339(),
             });
         }
-    }
+        list.clone()
+    };
     state.save_trusted();
     state.sync_trust_to_manager();
+    let _ = app.emit("qsp:trusted-updated", &snapshot);
 }
 
 #[tauri::command]
@@ -552,20 +635,20 @@ pub fn list_trusted_devices(state: State<'_, AppState>) -> Vec<TrustedDevice> {
 }
 
 #[tauri::command]
-pub fn trust_device(state: State<'_, AppState>, args: TrustDeviceArgs) -> Vec<TrustedDevice> {
-    add_trusted_inner(&state, args);
-    state.trusted_devices.read_safe().clone()
-}
-
-#[tauri::command]
-pub fn remove_trusted_device(state: State<'_, AppState>, fingerprint: String) -> Vec<TrustedDevice> {
-    {
+pub fn remove_trusted_device(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    fingerprint: String,
+) -> Vec<TrustedDevice> {
+    let snapshot = {
         let mut list = state.trusted_devices.write_safe();
         list.retain(|d| d.fingerprint != fingerprint);
-    }
+        list.clone()
+    };
     state.save_trusted();
     state.sync_trust_to_manager();
-    state.trusted_devices.read_safe().clone()
+    let _ = app.emit("qsp:trusted-updated", &snapshot);
+    snapshot
 }
 
 #[tauri::command]
@@ -782,7 +865,7 @@ pub async fn pick_download_dir(
 
 #[cfg(test)]
 mod tests {
-    use super::detect_text_kind;
+    use super::{detect_text_kind, is_persistable_trust_fingerprint};
     use qsp_core::TextKind;
 
     #[test]
@@ -798,6 +881,15 @@ mod tests {
             TextKind::Plain
         );
         assert_eq!(detect_text_kind("hello world"), TextKind::Plain);
+    }
+
+    #[test]
+    fn persistable_trust_fingerprint_only_allows_stable_dev_ids() {
+        assert!(is_persistable_trust_fingerprint("dev:0123456789abcdef"));
+        assert!(!is_persistable_trust_fingerprint(""));
+        assert!(!is_persistable_trust_fingerprint("dev:"));
+        assert!(!is_persistable_trust_fingerprint("ecdh:0123456789abcdef"));
+        assert!(!is_persistable_trust_fingerprint("qr:0123456789abcdef"));
     }
 }
 

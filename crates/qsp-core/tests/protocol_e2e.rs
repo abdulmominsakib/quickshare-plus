@@ -721,3 +721,450 @@ async fn next_payload(
         }
     }
 }
+
+#[test]
+fn test_device_fingerprint_normalization_and_guards() {
+    use qsp_core::device_fingerprint;
+
+    let a = device_fingerprint("  Pixel   9\tPro ", DeviceType::Phone).expect("valid phone");
+    let b = device_fingerprint("pixel 9 pro", DeviceType::Phone).expect("normalized phone");
+    assert!(a.starts_with("dev:"));
+    assert_eq!(a, b);
+
+    let tablet = device_fingerprint("Pixel 9 Pro", DeviceType::Tablet).expect("valid tablet");
+    assert_ne!(a, tablet);
+
+    for generic in [
+        "",
+        "   ",
+        "Nearby Device",
+        "  nearby   device ",
+        "Phone",
+        "Android",
+        "Quick Share",
+        "Mac",
+        "Tablet",
+        "Laptop",
+        "Device",
+    ] {
+        assert!(
+            device_fingerprint(generic, DeviceType::Phone).is_none(),
+            "expected None for generic name '{generic}'"
+        );
+        assert!(
+            device_fingerprint(generic, DeviceType::Unknown).is_none(),
+            "expected None for generic name '{generic}'"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_e2e_trusted_device_auto_accepts_across_sessions() {
+    let recv_dir = temp_dir("recv_trust");
+    let receiver = QuickShareManager::start(ManagerConfig {
+        device_name: "TrustRxMac".into(),
+        download_dir: recv_dir.clone(),
+        listen_port: 0,
+        visibility: VisibilityMode::Everyone,
+        trusted_fingerprints: HashSet::new(),
+        auto_accept_trusted: true,
+        auto_accept_qr: true,
+    })
+    .await
+    .unwrap();
+
+    let sender = QuickShareManager::start(ManagerConfig {
+        device_name: "Pixel 9 Pro".into(),
+        download_dir: temp_dir("tx_dl_trust"),
+        listen_port: 0,
+        visibility: VisibilityMode::Paused,
+        trusted_fingerprints: HashSet::new(),
+        auto_accept_trusted: false,
+        auto_accept_qr: false,
+    })
+    .await
+    .unwrap();
+
+    let mut recv_events = receiver.subscribe();
+    let target = RemoteDeviceInfo {
+        id: "loopback-trust".into(),
+        name: "TrustRxMac".into(),
+        device_type: DeviceType::Laptop,
+        addresses: vec![SocketAddr::from(([127, 0, 0, 1], receiver.listen_port()))],
+        port: receiver.listen_port(),
+        qr_paired: false,
+        fingerprint: None,
+    };
+
+    // Session 1: untrusted peer triggers IncomingRequest with a stable dev: fingerprint
+    sender
+        .send_text_to_device(target.clone(), "first item".into(), TextKind::Plain)
+        .await
+        .expect("send first");
+
+    let req = timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(QspEvent::IncomingRequest { request }) = recv_events.recv().await {
+                return request;
+            }
+        }
+    })
+    .await
+    .expect("first incoming request timeout");
+
+    assert!(req.peer_fingerprint.starts_with("dev:"));
+    assert!(!req.trusted);
+
+    receiver
+        .respond_consent(&req.transfer_id, true)
+        .await
+        .expect("accept first");
+
+    let first_done = timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(QspEvent::TransferCompleted { completed }) = recv_events.recv().await {
+                return completed;
+            }
+        }
+    })
+    .await
+    .expect("first transfer completion timeout");
+    assert_eq!(first_done.text_content.as_deref(), Some("first item"));
+
+    // Trust the peer for subsequent sessions
+    receiver.set_trust_policy(HashSet::from([req.peer_fingerprint.clone()]), true, true);
+
+    // Session 2: brand new connection & ephemeral UKEY2 keys must auto-accept without IncomingRequest
+    sender
+        .send_text_to_device(target, "second item".into(), TextKind::Plain)
+        .await
+        .expect("send second");
+
+    let second_done = timeout(Duration::from_secs(10), async {
+        loop {
+            match recv_events.recv().await {
+                Ok(QspEvent::IncomingRequest { .. }) => {
+                    panic!("trusted device should auto-accept without IncomingRequest");
+                }
+                Ok(QspEvent::TransferCompleted { completed }) => return completed,
+                Ok(QspEvent::TransferFailed { error, .. }) => panic!("second failed: {error}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("second transfer completion timeout");
+
+    assert_eq!(second_done.text_content.as_deref(), Some("second item"));
+    assert_eq!(second_done.peer_fingerprint, req.peer_fingerprint);
+
+    sender.shutdown();
+    receiver.shutdown();
+    let _ = std::fs::remove_dir_all(&recv_dir);
+}
+
+#[tokio::test]
+async fn test_e2e_trusted_only_visibility_accepts_trusted_and_rejects_untrusted() {
+    let recv_dir = temp_dir("recv_trusted_only");
+    let trusted_fp =
+        qsp_core::device_fingerprint("TrustedPhone", DeviceType::Laptop).expect("valid fp");
+    let receiver = QuickShareManager::start(ManagerConfig {
+        device_name: "TrustedOnlyMac".into(),
+        download_dir: recv_dir.clone(),
+        listen_port: 0,
+        visibility: VisibilityMode::TrustedOnly,
+        trusted_fingerprints: HashSet::from([trusted_fp.clone()]),
+        auto_accept_trusted: true,
+        auto_accept_qr: true,
+    })
+    .await
+    .unwrap();
+
+    let untrusted_sender = QuickShareManager::start(ManagerConfig {
+        device_name: "StrangerPhone".into(),
+        download_dir: temp_dir("tx_dl_stranger"),
+        listen_port: 0,
+        visibility: VisibilityMode::Paused,
+        trusted_fingerprints: HashSet::new(),
+        auto_accept_trusted: false,
+        auto_accept_qr: false,
+    })
+    .await
+    .unwrap();
+
+    let trusted_sender = QuickShareManager::start(ManagerConfig {
+        device_name: "TrustedPhone".into(),
+        download_dir: temp_dir("tx_dl_trusted"),
+        listen_port: 0,
+        visibility: VisibilityMode::Paused,
+        trusted_fingerprints: HashSet::new(),
+        auto_accept_trusted: false,
+        auto_accept_qr: false,
+    })
+    .await
+    .unwrap();
+
+    let target = RemoteDeviceInfo {
+        id: "loopback-trusted-only".into(),
+        name: "TrustedOnlyMac".into(),
+        device_type: DeviceType::Laptop,
+        addresses: vec![SocketAddr::from(([127, 0, 0, 1], receiver.listen_port()))],
+        port: receiver.listen_port(),
+        qr_paired: false,
+        fingerprint: None,
+    };
+
+    let mut recv_events = receiver.subscribe();
+    let mut untrusted_events = untrusted_sender.subscribe();
+
+    untrusted_sender
+        .send_text_to_device(target.clone(), "blocked".into(), TextKind::Plain)
+        .await
+        .expect("start untrusted send");
+
+    let tx_err = timeout(Duration::from_secs(10), async {
+        loop {
+            match untrusted_events.recv().await {
+                Ok(QspEvent::TransferFailed { error, .. }) => return error,
+                Ok(QspEvent::TransferCompleted { .. }) => {
+                    panic!("untrusted sender must be rejected in TrustedOnly mode");
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("untrusted rejection timeout");
+    assert!(tx_err.to_lowercase().contains("declined"));
+
+    // Verify receiver also failed/rejected without emitting IncomingRequest
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match recv_events.recv().await {
+                Ok(QspEvent::IncomingRequest { .. }) => {
+                    panic!("untrusted sender must not emit IncomingRequest in TrustedOnly mode");
+                }
+                Ok(QspEvent::TransferFailed { .. }) => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("receiver rejection event timeout");
+
+    // Now trusted sender succeeds automatically without IncomingRequest
+    trusted_sender
+        .send_text_to_device(target, "welcome back".into(), TextKind::Plain)
+        .await
+        .expect("start trusted send");
+
+    let done = timeout(Duration::from_secs(10), async {
+        loop {
+            match recv_events.recv().await {
+                Ok(QspEvent::IncomingRequest { .. }) => {
+                    panic!("trusted peer should auto-accept in TrustedOnly mode");
+                }
+                Ok(QspEvent::TransferCompleted { completed }) => return completed,
+                Ok(QspEvent::TransferFailed { error, .. }) => {
+                    panic!("trusted transfer failed: {error}");
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("trusted completion timeout");
+
+    assert_eq!(done.text_content.as_deref(), Some("welcome back"));
+    assert_eq!(done.peer_fingerprint, trusted_fp);
+
+    untrusted_sender.shutdown();
+    trusted_sender.shutdown();
+    receiver.shutdown();
+    let _ = std::fs::remove_dir_all(&recv_dir);
+}
+
+#[tokio::test]
+async fn test_e2e_anonymous_peer_stays_ecdh_and_untrusted() {
+    use prost::Message;
+    use qsp_core::framing::{read_frame, send_secure, write_frame};
+    use qsp_core::inbound::send_bytes_payload;
+    use qsp_core::proto::offline::{
+        connection_request_frame::Medium,
+        connection_response_frame::ResponseStatus,
+        offline_frame::Version as OV,
+        v1_frame::FrameType as OT,
+        ConnectionRequestFrame, ConnectionResponseFrame, OfflineFrame, V1Frame,
+    };
+    use qsp_core::proto::sharing_nearby::{
+        frame::Version as SV,
+        text_metadata::Type as ProtoTextType,
+        v1_frame::FrameType as ST,
+        Frame as SFrame, IntroductionFrame, PairedKeyEncryptionFrame, PairedKeyResultFrame,
+        TextMetadata as ProtoTextMetadata, V1Frame as SV1,
+    };
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    let recv_dir = temp_dir("recv_anon");
+    let receiver = QuickShareManager::start(ManagerConfig {
+        device_name: "AnonRxMac".into(),
+        download_dir: recv_dir.clone(),
+        listen_port: 0,
+        visibility: VisibilityMode::Everyone,
+        trusted_fingerprints: HashSet::new(),
+        auto_accept_trusted: true,
+        auto_accept_qr: true,
+    })
+    .await
+    .unwrap();
+
+    let mut recv_events = receiver.subscribe();
+    let addr = SocketAddr::from(([127, 0, 0, 1], receiver.listen_port()));
+
+    let peer_task = tokio::spawn(async move {
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut rd, wr_raw) = stream.into_split();
+        let wr = Arc::new(Mutex::new(wr_raw));
+
+        // 17-byte hidden-name EndpointInfo (visibility bit 0x10 set => no name)
+        let mut hidden_ep = vec![0x10 | (1 << 1)];
+        hidden_ep.extend_from_slice(&[0xAB; 16]);
+        let conn_req = OfflineFrame {
+            version: Some(OV::V1 as i32),
+            v1: Some(V1Frame {
+                r#type: Some(OT::ConnectionRequest as i32),
+                connection_request: Some(ConnectionRequestFrame {
+                    endpoint_id: Some("ANON".into()),
+                    endpoint_name: None,
+                    mediums: vec![Medium::WifiLan as i32],
+                    endpoint_info: Some(hidden_ep),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        };
+        write_frame(&mut *wr.lock().await, &conn_req.encode_to_vec())
+            .await
+            .unwrap();
+
+        let hs = Ukey2ClientHandshake::start();
+        write_frame(&mut *wr.lock().await, &hs.client_init_raw)
+            .await
+            .unwrap();
+        let server_init = read_frame(&mut rd).await.unwrap();
+        let keys = hs.finish(&server_init).unwrap();
+
+        write_frame(&mut *wr.lock().await, &hs.client_finish_raw)
+            .await
+            .unwrap();
+        #[allow(deprecated)]
+        let conn_resp = OfflineFrame {
+            version: Some(OV::V1 as i32),
+            v1: Some(V1Frame {
+                r#type: Some(OT::ConnectionResponse as i32),
+                connection_response: Some(ConnectionResponseFrame {
+                    status: Some(0),
+                    response: Some(ResponseStatus::Accept as i32),
+                    safe_to_disconnect_version: Some(6),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        };
+        write_frame(&mut *wr.lock().await, &conn_resp.encode_to_vec())
+            .await
+            .unwrap();
+        let _peer_resp = read_frame(&mut rd).await.unwrap();
+
+        let tx = Arc::new(Mutex::new(SecureChannel::new(&keys)));
+        let mut rx = SecureChannel::new(&keys);
+        let send = |f: OfflineFrame| {
+            let (w, t) = (Arc::clone(&wr), Arc::clone(&tx));
+            async move { send_secure(&w, &t, f.encode_to_vec()).await }
+        };
+
+        let (_, _rx_pke) = next_payload(&mut rd, &mut rx).await;
+        let sharing = |ty: ST, body: SV1| SFrame {
+            version: Some(SV::V1 as i32),
+            v1: Some(SV1 { r#type: Some(ty as i32), ..body }),
+        };
+        let pke = sharing(
+            ST::PairedKeyEncryption,
+            SV1 {
+                paired_key_encryption: Some(PairedKeyEncryptionFrame {
+                    signed_data: Some(vec![0; 72]),
+                    secret_id_hash: Some(vec![0; 6]),
+                    optional_signed_data: None,
+                    qr_code_handshake_data: None,
+                }),
+                ..Default::default()
+            },
+        );
+        send_bytes_payload(&send, pke.encode_to_vec(), 21)
+            .await
+            .unwrap();
+
+        let pkr = sharing(
+            ST::PairedKeyResult,
+            SV1 {
+                paired_key_result: Some(PairedKeyResultFrame {
+                    status: Some(3),
+                    os_type: None,
+                }),
+                ..Default::default()
+            },
+        );
+        send_bytes_payload(&send, pkr.encode_to_vec(), 22)
+            .await
+            .unwrap();
+        let (_, _rx_pkr) = next_payload(&mut rd, &mut rx).await;
+
+        let intro = sharing(
+            ST::Introduction,
+            SV1 {
+                introduction: Some(IntroductionFrame {
+                    text_metadata: vec![ProtoTextMetadata {
+                        text_title: Some("Anon Note".into()),
+                        r#type: Some(ProtoTextType::Text as i32),
+                        payload_id: Some(99),
+                        size: Some(5),
+                        id: Some(1),
+                        is_sensitive_text: Some(false),
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        send_bytes_payload(&send, intro.encode_to_vec(), 23)
+            .await
+            .unwrap();
+
+        // Wait until receiver sends consent Reject (or closes)
+        let _ = next_payload(&mut rd, &mut rx).await;
+    });
+
+    let req = timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(QspEvent::IncomingRequest { request }) = recv_events.recv().await {
+                return request;
+            }
+        }
+    })
+    .await
+    .expect("anonymous incoming request timeout");
+
+    assert_eq!(req.device.name, "Nearby Device");
+    assert!(
+        req.peer_fingerprint.starts_with("ecdh:"),
+        "expected ecdh: fingerprint, got {}",
+        req.peer_fingerprint
+    );
+    assert!(!req.trusted);
+
+    receiver.respond_consent(&req.transfer_id, false).await.unwrap();
+    let _ = timeout(Duration::from_secs(5), peer_task).await;
+    receiver.shutdown();
+    let _ = std::fs::remove_dir_all(&recv_dir);
+}

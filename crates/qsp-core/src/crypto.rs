@@ -508,3 +508,33 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     }
     s
 }
+
+/// Derive a stable fingerprint from a peer's announced name and device type.
+/// Returns `None` for empty or generic fallback names like `"Nearby Device"`.
+pub fn device_fingerprint(name: &str, device_type: crate::types::DeviceType) -> Option<String> {
+    let normalized: String = name
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    const GENERIC_NAMES: [&str; 8] = [
+        "nearby device",
+        "phone",
+        "tablet",
+        "laptop",
+        "mac",
+        "android",
+        "quick share",
+        "device",
+    ];
+    if normalized.is_empty() || GENERIC_NAMES.contains(&normalized.as_str()) {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"qsp-device:v1:");
+    hasher.update([device_type.to_raw()]);
+    hasher.update(b":");
+    hasher.update(normalized.as_bytes());
+    let digest = hasher.finalize();
+    Some(format!("dev:{}", hex_encode(&digest[..16])))
+}

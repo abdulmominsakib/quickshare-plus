@@ -21,6 +21,7 @@ import {
   listenOutboundStarted,
   listenPrefillText,
   listenSettingsUpdated,
+  listenTrustedUpdated,
   writeClipboardText,
 } from "./lib/tauri";
 import type {
@@ -44,6 +45,7 @@ interface ToastItem {
   textContent?: string;
   isUrl?: boolean;
   autoCopied?: boolean;
+  durationMs?: number;
 }
 
 function isCancelMessage(msg: string): boolean {
@@ -78,6 +80,7 @@ export function App() {
     autoAcceptQr: true,
     notificationsEnabled: true,
     soundEnabled: true,
+    showInDock: false,
     appearance: "system",
     favoriteDeviceIds: [],
     autoCopyClipboard: "trusted_only",
@@ -126,19 +129,63 @@ export function App() {
     if (set.size > 64) set.delete(set.values().next().value as string);
   };
 
+  const toastTimersRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map());
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      timers.forEach((t) => clearTimeout(t));
+      timers.clear();
+    };
+  }, []);
+
+  const dismissToast = useCallback((id: number) => {
+    const existing = toastTimersRef.current.get(id);
+    if (existing) {
+      clearTimeout(existing);
+      toastTimersRef.current.delete(id);
+    }
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const scheduleToastDismiss = useCallback(
+    (id: number, ms: number) => {
+      const existing = toastTimersRef.current.get(id);
+      if (existing) clearTimeout(existing);
+      const timer = setTimeout(() => {
+        toastTimersRef.current.delete(id);
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, ms);
+      toastTimersRef.current.set(id, timer);
+    },
+    []
+  );
+
   const notify = useCallback(
     (
       message: string,
       isError = false,
-      extra?: { textContent?: string; isUrl?: boolean; autoCopied?: boolean }
+      extra?: { textContent?: string; isUrl?: boolean; autoCopied?: boolean; durationMs?: number }
     ) => {
       const id = Date.now() + Math.random();
-      setToasts((prev) => [...prev.slice(-2), { id, message, isError, ...extra }]);
-      setTimeout(() => {
-        setToasts((prev) => prev.filter((t) => t.id !== id));
-      }, extra?.textContent ? 9000 : 4200);
+      const duration = extra?.durationMs ?? (extra?.textContent ? 9000 : 4200);
+      setToasts((prev) => {
+        const next = [...prev, { id, message, isError, ...extra }];
+        if (next.length > 3) {
+          for (const dropped of next.slice(0, next.length - 3)) {
+            const t = toastTimersRef.current.get(dropped.id);
+            if (t) {
+              clearTimeout(t);
+              toastTimersRef.current.delete(dropped.id);
+            }
+          }
+          return next.slice(-3);
+        }
+        return next;
+      });
+      scheduleToastDismiss(id, duration);
     },
-    []
+    [scheduleToastDismiss]
   );
 
   useEffect(() => {
@@ -367,6 +414,11 @@ export function App() {
     reg(
       listenBackendToast((payload) => {
         notify(payload.message, payload.isError);
+      })
+    );
+    reg(
+      listenTrustedUpdated((list) => {
+        setTrustedDevices(list);
       })
     );
     return () => {
@@ -609,7 +661,7 @@ export function App() {
               { name: "Vacation_Clip.mp4", size: 128 * 1024 * 1024, mimeType: "video/mp4" },
             ],
             totalBytes: 170 * 1024 * 1024,
-            peerFingerprint: "ecdh:preview",
+            peerFingerprint: "dev:preview",
             qrVerified: false,
             trusted: false,
           },
@@ -815,7 +867,12 @@ export function App() {
             onClose={() => setReceiveQrModal(false)}
           />
         )}
-        <ToastStack toasts={toasts} setToasts={setToasts} />
+        <ToastStack
+          toasts={toasts}
+          onDismiss={dismissToast}
+          onExtendToast={scheduleToastDismiss}
+          onNotify={notify}
+        />
       </div>
     );
   }
@@ -913,68 +970,106 @@ export function App() {
           onClose={() => setReceiveQrModal(false)}
         />
       )}
-      <ToastStack toasts={toasts} setToasts={setToasts} />
+      <ToastStack
+        toasts={toasts}
+        onDismiss={dismissToast}
+        onExtendToast={scheduleToastDismiss}
+        onNotify={notify}
+      />
     </div>
   );
 }
 
 function ToastStack({
   toasts,
-  setToasts,
+  onDismiss,
+  onExtendToast,
+  onNotify,
 }: {
   toasts: ToastItem[];
-  setToasts: React.Dispatch<React.SetStateAction<ToastItem[]>>;
+  onDismiss: (id: number) => void;
+  onExtendToast: (id: number, ms: number) => void;
+  onNotify: (message: string, isError?: boolean, extra?: { durationMs?: number }) => void;
 }) {
+  const [copiedToastId, setCopiedToastId] = useState<number | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  const handleCopyToastText = async (id: number, text: string) => {
+    try {
+      await writeClipboardText(text);
+      setCopiedToastId(id);
+      onExtendToast(id, 2500);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedToastId(null), 1500);
+    } catch (err) {
+      onNotify(String(err), true, { durationMs: 2500 });
+    }
+  };
+
   return (
-    <div className="fixed bottom-3 right-3 z-50 space-y-2 max-w-xs">
-      {toasts.map((t) => (
-        <div
-          key={t.id}
-          className="cu-elevated rounded-xl px-3.5 py-2.5 flex items-start justify-between gap-2.5 text-[12px]"
-        >
-          <div className="min-w-0 space-y-1">
-            <div className="flex items-center gap-1.5 flex-wrap">
-              <span className={t.isError ? "text-[var(--red)] font-medium" : "text-[var(--text-primary)] font-medium"}>
-                {t.message}
-              </span>
-              {t.autoCopied && (
-                <span className="px-1.5 py-0.5 rounded bg-[var(--green)]/15 text-[var(--green)] text-[10px] font-semibold">
-                  Copied
+    <div className="fixed bottom-3 right-3 z-50 space-y-2 max-w-xs cu-stagger">
+      {toasts.map((t) => {
+        const isCopied = copiedToastId === t.id;
+        return (
+          <div
+            key={t.id}
+            className="cu-elevated rounded-xl px-3.5 py-2.5 flex items-start justify-between gap-2.5 text-[12px]"
+          >
+            <div className="min-w-0 space-y-1">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className={t.isError ? "text-[var(--red)] font-medium" : "text-[var(--text-primary)] font-medium"}>
+                  {t.message}
                 </span>
+                {t.autoCopied && (
+                  <span className="px-1.5 py-0.5 rounded bg-[var(--green)]/15 text-[var(--green)] text-[10px] font-semibold">
+                    Copied
+                  </span>
+                )}
+              </div>
+              {t.textContent && (
+                <div className="space-y-1">
+                  <div className="text-[11.5px] text-[var(--text-secondary)] bg-[var(--bg-subtle)] px-2 py-1 rounded-md break-all max-h-16 overflow-y-auto">
+                    {t.textContent}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      onClick={() => handleCopyToastText(t.id, t.textContent!)}
+                      className={`px-2 py-0.5 rounded text-[11px] font-medium flex items-center gap-1 cursor-pointer transition-colors ${
+                        isCopied
+                          ? "bg-[var(--green)]/15 text-[var(--green)]"
+                          : "bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)]"
+                      }`}
+                    >
+                      {isCopied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                      {isCopied ? "Copied" : "Copy"}
+                    </button>
+                    {t.isUrl && (
+                      <button
+                        onClick={() => api.openExternalUrl(t.textContent!).catch(() => {})}
+                        className="px-2 py-0.5 rounded bg-[var(--accent)] text-white text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                      >
+                        <ExternalLink className="w-3 h-3" /> Open
+                      </button>
+                    )}
+                  </div>
+                </div>
               )}
             </div>
-            {t.textContent && (
-              <div className="space-y-1">
-                <div className="text-[11.5px] text-[var(--text-secondary)] bg-[var(--bg-subtle)] px-2 py-1 rounded-md break-all max-h-16 overflow-y-auto">
-                  {t.textContent}
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    onClick={() => writeClipboardText(t.textContent!)}
-                    className="px-2 py-0.5 rounded bg-[var(--bg-subtle)] text-[11px] font-medium flex items-center gap-1 cursor-pointer"
-                  >
-                    <Copy className="w-3 h-3" /> Copy
-                  </button>
-                  {t.isUrl && (
-                    <button
-                      onClick={() => api.openExternalUrl(t.textContent!).catch(() => {})}
-                      className="px-2 py-0.5 rounded bg-[var(--accent)] text-white text-[11px] font-medium flex items-center gap-1 cursor-pointer"
-                    >
-                      <ExternalLink className="w-3 h-3" /> Open
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
+            <button
+              onClick={() => onDismiss(t.id)}
+              className="text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
+            >
+              {t.isError ? <X className="w-3.5 h-3.5" /> : <Check className="w-3.5 h-3.5 text-[var(--green)]" />}
+            </button>
           </div>
-          <button
-            onClick={() => setToasts((prev) => prev.filter((x) => x.id !== t.id))}
-            className="text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
-          >
-            {t.isError ? <X className="w-3.5 h-3.5" /> : <Check className="w-3.5 h-3.5 text-[var(--green)]" />}
-          </button>
-        </div>
-      ))}
+        );
+      })}
     </div>
   );
 }

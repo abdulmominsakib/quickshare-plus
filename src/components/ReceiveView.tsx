@@ -192,7 +192,7 @@ export function ReceiveView({
                   >
                     Decline
                   </button>
-                  {!req.trusted && (
+                  {!req.trusted && req.peerFingerprint.startsWith("dev:") && (
                     <button
                       onClick={() => onRespondConsent(req, true, true)}
                       className="cu-btn cu-btn-lg cu-btn-tint"

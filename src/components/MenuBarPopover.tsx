@@ -102,7 +102,7 @@ interface MenuBarPopoverProps {
   onClearReceiveQr: () => void;
   onClearHistory: () => Promise<void>;
   onOpenFullWindow: () => void;
-  onNotify: (msg: string, isError?: boolean) => void;
+  onNotify: (msg: string, isError?: boolean, extra?: { durationMs?: number }) => void;
   attention?: { transferId: string; nonce: number } | null;
   completedNonce?: number | null;
 }
@@ -153,9 +153,28 @@ export function MenuBarPopover({
   const [doctor, setDoctor] = useState<DoctorReport | null>(null);
   const [nameDraft, setNameDraft] = useState(settings.deviceName);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const rootRef = useRef<HTMLDivElement>(null);
   const [showDone, setShowDone] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+    };
+  }, []);
+
+  const handleCopyText = async (id: string, text: string) => {
+    try {
+      await writeClipboardText(text);
+      setCopiedId(id);
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = setTimeout(() => setCopiedId(null), 1500);
+    } catch (err) {
+      onNotify(String(err), true);
+    }
+  };
 
   useEffect(() => {
     setNameDraft(settings.deviceName);
@@ -547,6 +566,12 @@ export function MenuBarPopover({
                       onChange={toggleLaunchAtLogin}
                     />
                     <SettingToggle
+                      label="Always Show in Dock"
+                      subtitle="When full window is closed"
+                      checked={settings.showInDock}
+                      onChange={(v) => onSaveSettings({ ...settings, showInDock: v })}
+                    />
+                    <SettingToggle
                       label="Auto-accept Trusted"
                       checked={settings.autoAcceptTrusted}
                       onChange={(v) => onSaveSettings({ ...settings, autoAcceptTrusted: v })}
@@ -750,7 +775,19 @@ export function MenuBarPopover({
                         </span>
                       </span>
                       <div className="min-w-0">
-                        <div className="text-[13px] font-semibold truncate">{req.device.name}</div>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-[13px] font-semibold truncate">{req.device.name}</span>
+                          {req.trusted && (
+                            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-[var(--green)]/15 text-[var(--green)] inline-flex items-center gap-0.5 shrink-0">
+                              <ShieldCheck className="w-2.5 h-2.5" strokeWidth={2} /> Trusted
+                            </span>
+                          )}
+                          {req.qrVerified && (
+                            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-[var(--accent-soft)] text-[var(--accent)] shrink-0">
+                              QR Verified
+                            </span>
+                          )}
+                        </div>
                         <div className="text-[11px] text-[var(--text-secondary)]">
                           {req.text
                             ? `Sharing ${req.text.kind === "url" ? "link" : "text"}`
@@ -770,7 +807,7 @@ export function MenuBarPopover({
                     >
                       Decline
                     </button>
-                    {!req.trusted && (
+                    {!req.trusted && req.peerFingerprint.startsWith("dev:") && (
                       <button
                         onClick={() => onRespondConsent(req, true, true)}
                         className="cu-btn cu-btn-lg cu-btn-tint"
@@ -1113,10 +1150,16 @@ export function MenuBarPopover({
                             <span className="truncate">
                               {h.textContent ?? (h.fileNames.join(", ") || "Transfer")}
                             </span>
-                            {h.autoCopied && (
+                            {copiedId === h.id ? (
                               <span className="px-1.5 py-0.5 rounded bg-[var(--green)]/15 text-[var(--green)] text-[10px] font-semibold shrink-0">
-                                Auto-copied
+                                Copied
                               </span>
+                            ) : (
+                              h.autoCopied && (
+                                <span className="px-1.5 py-0.5 rounded bg-[var(--green)]/15 text-[var(--green)] text-[10px] font-semibold shrink-0">
+                                  Auto-copied
+                                </span>
+                              )
                             )}
                           </div>
                           <div className="text-[11px] text-[var(--text-tertiary)] truncate tabular-nums">
@@ -1128,11 +1171,17 @@ export function MenuBarPopover({
                       <div className="flex items-center gap-0.5 shrink-0">
                         {h.textContent && (
                           <button
-                            onClick={() => writeClipboardText(h.textContent!)}
-                            className="cu-icon-btn"
-                            title="Copy"
+                            onClick={() => handleCopyText(h.id, h.textContent!)}
+                            className={`cu-icon-btn ${
+                              copiedId === h.id ? "!bg-[var(--green)]/15 !text-[var(--green)]" : ""
+                            }`}
+                            title={copiedId === h.id ? "Copied" : "Copy text"}
                           >
-                            <Copy className="w-3.5 h-3.5" strokeWidth={1.75} />
+                            {copiedId === h.id ? (
+                              <Check className="w-3.5 h-3.5" strokeWidth={2.25} />
+                            ) : (
+                              <Copy className="w-3.5 h-3.5" strokeWidth={1.75} />
+                            )}
                           </button>
                         )}
                         {h.textKind === "url" && h.textContent && (
@@ -1184,16 +1233,23 @@ export function MenuBarPopover({
 
 function SettingToggle({
   label,
+  subtitle,
   checked,
   onChange,
 }: {
   label: string;
+  subtitle?: string;
   checked: boolean;
   onChange: (next: boolean) => void;
 }) {
   return (
-    <div className="px-3 min-h-[34px] flex items-center justify-between gap-2">
-      <span>{label}</span>
+    <div className="px-3 min-h-[34px] py-1 flex items-center justify-between gap-2">
+      <div className="min-w-0">
+        <div>{label}</div>
+        {subtitle && (
+          <div className="text-[11px] text-[var(--text-secondary)] leading-tight">{subtitle}</div>
+        )}
+      </div>
       <CupertinoSwitch checked={checked} onChange={onChange} label={label} />
     </div>
   );

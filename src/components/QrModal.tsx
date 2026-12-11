@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import QRCode from "qrcode";
 import { Check, Copy, QrCode, X } from "lucide-react";
 import { writeClipboardText } from "../lib/tauri";
@@ -16,6 +16,17 @@ export function QrModal({ mode, qrUrl, onPairUrl, onClose }: QrModalProps) {
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    setError(null);
+  }, [mode]);
 
   useEffect(() => {
     if (mode === "send" && qrUrl) {
@@ -35,9 +46,15 @@ export function QrModal({ mode, qrUrl, onPairUrl, onClose }: QrModalProps) {
 
   const handleCopy = async () => {
     if (!qrUrl) return;
-    await writeClipboardText(qrUrl);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
+    setError(null);
+    try {
+      await writeClipboardText(qrUrl);
+      setCopied(true);
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = setTimeout(() => setCopied(false), 1800);
+    } catch (err) {
+      setError(String(err));
+    }
   };
 
   const handleSubmitReceive = async (e: React.FormEvent) => {
@@ -91,12 +108,21 @@ export function QrModal({ mode, qrUrl, onPairUrl, onClose }: QrModalProps) {
                 )}
               </div>
             </div>
+            {error && (
+              <div className="text-[12px] text-[var(--red)] bg-[var(--red)]/10 px-3 py-2 rounded-lg">
+                {error}
+              </div>
+            )}
             {qrUrl && (
               <button
                 onClick={handleCopy}
-                className="w-full py-2 px-3 rounded-xl bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-[12.5px] font-medium text-[var(--text-primary)] flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                className={`w-full py-2 px-3 rounded-xl text-[12.5px] font-medium flex items-center justify-center gap-2 cursor-pointer transition-colors ${
+                  copied
+                    ? "bg-[var(--green)]/15 text-[var(--green)]"
+                    : "bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)]"
+                }`}
               >
-                {copied ? <Check className="w-3.5 h-3.5 text-[var(--green)]" /> : <Copy className="w-3.5 h-3.5" />}
+                {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                 {copied ? "Copied Pairing URL" : "Copy Pairing URL"}
               </button>
             )}

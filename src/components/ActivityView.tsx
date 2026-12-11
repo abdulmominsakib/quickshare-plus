@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownLeft,
   ArrowUpRight,
@@ -16,13 +16,20 @@ import type { HistoryEntry } from "../types";
 interface ActivityViewProps {
   history: HistoryEntry[];
   onClearHistory: () => Promise<void>;
-  onNotify: (msg: string, isError?: boolean) => void;
+  onNotify: (msg: string, isError?: boolean, extra?: { durationMs?: number }) => void;
 }
 
 export function ActivityView({ history, onClearHistory, onNotify }: ActivityViewProps) {
   const [filter, setFilter] = useState<"all" | "inbound" | "outbound" | "usb">("all");
   const [confirmClear, setConfirmClear] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+    };
+  }, []);
 
   const filtered = useMemo(() => {
     if (filter === "all") return history;
@@ -35,9 +42,15 @@ export function ActivityView({ history, onClearHistory, onNotify }: ActivityView
   );
 
   const handleCopy = async (id: string, text: string) => {
-    await writeClipboardText(text);
-    setCopiedId(id);
-    setTimeout(() => setCopiedId(null), 1500);
+    try {
+      await writeClipboardText(text);
+      setCopiedId(id);
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = setTimeout(() => setCopiedId(null), 1500);
+      onNotify("Copied to clipboard", false, { durationMs: 1800 });
+    } catch (err) {
+      onNotify(String(err), true);
+    }
   };
 
   return (
@@ -176,14 +189,18 @@ export function ActivityView({ history, onClearHistory, onNotify }: ActivityView
                     <>
                       <button
                         onClick={() => handleCopy(item.id, item.textContent!)}
-                        className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-[12px] font-medium text-[var(--text-primary)] flex items-center gap-1 cursor-pointer"
+                        className={`px-2.5 py-1.5 rounded-lg text-[12px] font-medium flex items-center gap-1 cursor-pointer transition-colors ${
+                          copiedId === item.id
+                            ? "bg-[var(--green)]/15 text-[var(--green)]"
+                            : "bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)]"
+                        }`}
                       >
                         {copiedId === item.id ? (
-                          <Check className="w-3.5 h-3.5 text-[var(--green)]" />
+                          <Check className="w-3.5 h-3.5" />
                         ) : (
                           <Copy className="w-3.5 h-3.5" />
                         )}
-                        Copy
+                        {copiedId === item.id ? "Copied" : "Copy"}
                       </button>
                       {item.textKind === "url" && (
                         <button

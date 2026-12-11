@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -26,7 +26,7 @@ interface DoctorSettingsViewProps {
   trustedDevices: TrustedDevice[];
   onSaveSettings: (next: AppSettings) => Promise<void>;
   onRemoveTrusted: (fingerprint: string) => Promise<void>;
-  onNotify: (msg: string, isError?: boolean) => void;
+  onNotify: (msg: string, isError?: boolean, extra?: { durationMs?: number }) => void;
 }
 
 export function DoctorSettingsView({
@@ -40,6 +40,13 @@ export function DoctorSettingsView({
   const [nameDraft, setNameDraft] = useState(settings.deviceName);
   const [doctor, setDoctor] = useState<DoctorReport | null>(null);
   const [copiedReport, setCopiedReport] = useState(false);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     setNameDraft(settings.deviceName);
@@ -78,9 +85,15 @@ export function DoctorSettingsView({
 
   const copyDoctorReport = async () => {
     if (!doctor) return;
-    await writeClipboardText(JSON.stringify(doctor, null, 2));
-    setCopiedReport(true);
-    setTimeout(() => setCopiedReport(false), 1600);
+    try {
+      await writeClipboardText(JSON.stringify(doctor, null, 2));
+      setCopiedReport(true);
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = setTimeout(() => setCopiedReport(false), 1600);
+      onNotify("Copied diagnostics report", false, { durationMs: 1800 });
+    } catch (err) {
+      onNotify(String(err), true);
+    }
   };
 
   return (
@@ -203,6 +216,14 @@ export function DoctorSettingsView({
             </div>
             <div className="border-t border-[var(--border-hairline)] pt-3.5">
               <ToggleRow
+                title="Always Show in Dock"
+                subtitle="Keep QuickShare+ in the macOS Dock even when the full window is closed"
+                checked={settings.showInDock}
+                onChange={(v) => onSaveSettings({ ...settings, showInDock: v })}
+              />
+            </div>
+            <div className="border-t border-[var(--border-hairline)] pt-3.5">
+              <ToggleRow
                 title="macOS Notifications"
                 subtitle="Show native notifications on incoming requests and completed transfers"
                 checked={settings.notificationsEnabled}
@@ -273,6 +294,9 @@ export function DoctorSettingsView({
                 Trusted Devices ({trustedDevices.length})
               </h3>
             </div>
+            <p className="text-[11.5px] text-[var(--text-secondary)]">
+              Local Wi-Fi trust matches peers by device name and type — best used on private networks.
+            </p>
             {trustedDevices.length === 0 ? (
               <p className="text-[12px] text-[var(--text-secondary)]">
                 No trusted devices yet. Click "Trust &amp; Accept" on an incoming transfer to pin a peer.
@@ -285,8 +309,8 @@ export function DoctorSettingsView({
                       <div className="text-[13px] font-medium text-[var(--text-primary)]">
                         {td.name}
                       </div>
-                      <div className="text-[11px] font-mono text-[var(--text-tertiary)]">
-                        {td.fingerprint}
+                      <div className="text-[11px] text-[var(--text-tertiary)]">
+                        {formatTrustedMeta(td)}
                       </div>
                     </div>
                     <button
@@ -312,10 +336,14 @@ export function DoctorSettingsView({
               <button
                 onClick={copyDoctorReport}
                 disabled={!doctor}
-                className="px-3 py-1.5 rounded-lg bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] border border-[var(--border-hairline)] text-[12px] font-medium flex items-center gap-1.5 cursor-pointer"
+                className={`px-3 py-1.5 rounded-lg border text-[12px] font-medium flex items-center gap-1.5 cursor-pointer transition-colors ${
+                  copiedReport
+                    ? "bg-[var(--green)]/15 border-[var(--green)]/30 text-[var(--green)]"
+                    : "bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] border-[var(--border-hairline)]"
+                }`}
               >
-                {copiedReport ? <Check className="w-3.5 h-3.5 text-[var(--green)]" /> : <Copy className="w-3.5 h-3.5" />}
-                Copy Report
+                {copiedReport ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                {copiedReport ? "Copied" : "Copy Report"}
               </button>
               <button
                 onClick={refreshDoctor}
@@ -369,6 +397,23 @@ export function DoctorSettingsView({
       )}
     </div>
   );
+}
+
+function formatTrustedMeta(td: TrustedDevice): string {
+  const kind =
+    td.deviceType === "phone"
+      ? "Phone"
+      : td.deviceType === "tablet"
+      ? "Tablet"
+      : td.deviceType === "laptop"
+      ? "Laptop"
+      : "Device";
+  const source = td.fingerprint.startsWith("qr:")
+    ? "QR Key"
+    : td.fingerprint.startsWith("dev:")
+    ? "Local Wi-Fi"
+    : "Verified Peer";
+  return `${kind} · ${source}`;
 }
 
 function ToggleRow({

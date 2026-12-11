@@ -108,14 +108,27 @@ export async function readClipboardText(): Promise<string> {
 
 export async function writeClipboardText(text: string): Promise<void> {
   if (!isTauri()) {
-    await navigator.clipboard?.writeText(text);
+    if (!navigator.clipboard?.writeText) {
+      throw new Error("Clipboard is unavailable in this browser");
+    }
+    await navigator.clipboard.writeText(text);
+    api.playSound("copied").catch(() => {});
     return;
   }
   const { writeText } = await import("@tauri-apps/plugin-clipboard-manager");
   await writeText(text);
+  api.playSound("copied").catch(() => {});
 }
 
 export type SoundName = "incoming" | "sent" | "received" | "failed" | "copied";
+
+export async function listenTrustedUpdated(
+  cb: (devices: TrustedDevice[]) => void
+): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<TrustedDevice[]>("qsp:trusted-updated", (event) => cb(event.payload));
+}
 
 export async function listenAttention(
   cb: (payload: { kind: string; transferId: string }) => void
@@ -190,6 +203,7 @@ export const api = {
   usbMkdir: (serial: string, path: string) => invoke<void>("usb_mkdir", { serial, path }),
   usbDelete: (serial: string, paths: string[]) => invoke<void>("usb_delete", { serial, paths }),
   previewSound: (name: SoundName) => invoke<void>("preview_sound", { name }),
+  playSound: (name: SoundName) => invoke<void>("play_sound", { name }),
   pickFiles: () => invoke<string[]>("pick_files"),
   pickFolders: () => invoke<string[]>("pick_folders"),
   pickDownloadDir: () => invoke<string | null>("pick_download_dir"),
@@ -204,6 +218,7 @@ const mockSettings: AppSettings = {
   autoAcceptQr: true,
   notificationsEnabled: true,
   soundEnabled: true,
+  showInDock: false,
   appearance: "system",
   favoriteDeviceIds: ["pix9"],
   autoCopyClipboard: "trusted_only",

@@ -155,7 +155,15 @@ pub fn show_popover(app: &AppHandle) {
         position_popover(app, &pop);
         prepare_reveal(app, &pop);
         #[cfg(target_os = "macos")]
-        let _ = app.show();
+        {
+            let main_visible = app
+                .get_webview_window("main")
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+            if !main_visible {
+                let _ = app.show();
+            }
+        }
         let _ = pop.show();
         let _ = pop.set_focus();
         finish_reveal(&pop);

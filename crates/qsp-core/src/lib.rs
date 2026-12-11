@@ -12,6 +12,7 @@ pub mod safety;
 pub mod types;
 pub mod usb;
 
+pub use crypto::device_fingerprint;
 pub use error::{CancellationReason, QspError, Result};
 pub use manager::{ManagerConfig, QuickShareManager};
 pub use types::*;

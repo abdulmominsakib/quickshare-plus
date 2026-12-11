@@ -143,6 +143,8 @@ pub struct AppSettings {
     pub last_text_target_id: Option<String>,
     #[serde(default = "default_true")]
     pub sound_enabled: bool,
+    #[serde(default)]
+    pub show_in_dock: bool,
 }
 
 impl Default for AppSettings {
@@ -162,6 +164,7 @@ impl Default for AppSettings {
             clipboard_shortcut_enabled: true,
             last_text_target_id: None,
             sound_enabled: true,
+            show_in_dock: false,
         }
     }
 }
@@ -278,7 +281,14 @@ impl AppState {
     pub fn load_persisted(data_dir: &std::path::Path) -> (AppSettings, Vec<TrustedDevice>, Vec<HistoryEntry>) {
         let _ = std::fs::create_dir_all(data_dir);
         let settings = read_json::<AppSettings>(&data_dir.join("settings.json")).unwrap_or_default();
-        let trusted = read_json::<Vec<TrustedDevice>>(&data_dir.join("trusted_devices.json")).unwrap_or_default();
+        let raw_trusted =
+            read_json::<Vec<TrustedDevice>>(&data_dir.join("trusted_devices.json")).unwrap_or_default();
+        let (trusted, changed) = migrate_legacy_trusted(raw_trusted);
+        if changed {
+            if let Err(e) = write_json(&data_dir.join("trusted_devices.json"), &trusted) {
+                tracing::warn!("Failed to persist migrated trusted devices: {e}");
+            }
+        }
         let history = read_json::<Vec<HistoryEntry>>(&data_dir.join("history.json")).unwrap_or_default();
         (settings, trusted, history)
     }
@@ -428,6 +438,31 @@ pub fn derive_tray_state(a: &Activity, paused: bool) -> TrayActivityState {
     }
 }
 
+/// Migrate legacy ephemeral `ecdh:` trusted entries to stable `dev:` fingerprints and deduplicate.
+pub(crate) fn migrate_legacy_trusted(trusted: Vec<TrustedDevice>) -> (Vec<TrustedDevice>, bool) {
+    let mut changed = false;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut migrated = Vec::with_capacity(trusted.len());
+
+    for mut td in trusted {
+        if td.fingerprint.starts_with("ecdh:") {
+            changed = true;
+            if let Some(stable_fp) = qsp_core::device_fingerprint(&td.name, td.device_type) {
+                td.fingerprint = stable_fp;
+            } else {
+                continue;
+            }
+        }
+        if seen.insert(td.fingerprint.clone()) {
+            migrated.push(td);
+        } else {
+            changed = true;
+        }
+    }
+
+    (migrated, changed)
+}
+
 fn read_json<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Option<T> {
     let bytes = std::fs::read(path).ok()?;
     match serde_json::from_slice(&bytes) {
@@ -476,5 +511,47 @@ mod tests {
         assert!(parsed.clipboard_shortcut_enabled);
         assert_eq!(parsed.last_text_target_id, None);
         assert!(parsed.sound_enabled);
+        assert!(!parsed.show_in_dock);
+    }
+
+    #[test]
+    fn legacy_ecdh_trusted_devices_migrate_and_deduplicate() {
+        let input = vec![
+            TrustedDevice {
+                fingerprint: "ecdh:1111222233334444".into(),
+                name: "Pixel 9 Pro".into(),
+                device_type: DeviceType::Phone,
+                added_at: "2026-01-01T00:00:00Z".into(),
+            },
+            TrustedDevice {
+                fingerprint: "ecdh:5555666677778888".into(),
+                name: "pixel 9 pro".into(),
+                device_type: DeviceType::Phone,
+                added_at: "2026-01-02T00:00:00Z".into(),
+            },
+            TrustedDevice {
+                fingerprint: "qr:abcdef0123456789".into(),
+                name: "Galaxy Tab S9".into(),
+                device_type: DeviceType::Tablet,
+                added_at: "2026-01-03T00:00:00Z".into(),
+            },
+            TrustedDevice {
+                fingerprint: "ecdh:9999aaaabbbbcccc".into(),
+                name: "Nearby Device".into(),
+                device_type: DeviceType::Unknown,
+                added_at: "2026-01-04T00:00:00Z".into(),
+            },
+        ];
+
+        let (out, changed) = migrate_legacy_trusted(input);
+        assert!(changed);
+        assert_eq!(out.len(), 2);
+        let expected_dev = qsp_core::device_fingerprint("Pixel 9 Pro", DeviceType::Phone).unwrap();
+        assert_eq!(out[0].fingerprint, expected_dev);
+        assert_eq!(out[1].fingerprint, "qr:abcdef0123456789");
+
+        let (out2, changed2) = migrate_legacy_trusted(out.clone());
+        assert!(!changed2);
+        assert_eq!(out2.len(), 2);
     }
 }

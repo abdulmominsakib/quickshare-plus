@@ -112,6 +112,7 @@ export interface AppSettings {
   autoAcceptQr: boolean;
   notificationsEnabled: boolean;
   soundEnabled: boolean;
+  showInDock: boolean;
   appearance: AppearanceMode;
   favoriteDeviceIds: string[];
   autoCopyClipboard: AutoCopyMode;

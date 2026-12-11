@@ -8,3 +8,6 @@ src-tauri/gen/
 *.log
 
 .env
+
+# Marketing videos, renders and assets (local only)
+marketing/
