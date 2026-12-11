@@ -18,7 +18,7 @@ fi
 
 pnpm install --frozen-lockfile
 # Build the .app first without notarizing yet so we can embed and sign the Share Extension.
-APPLE_ID="" APPLE_PASSWORD="" pnpm tauri build --target "$TARGET" --bundles app
+env -u APPLE_ID -u APPLE_PASSWORD -u APPLE_TEAM_ID pnpm tauri build --target "$TARGET" --bundles app
 
 BUNDLE="target/$TARGET/release/bundle"
 [[ -d "$BUNDLE" ]] || BUNDLE="src-tauri/target/$TARGET/release/bundle"
