@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>QuickShare+ uses your local Wi-Fi network to discover nearby Android devices and transfer files via Google Quick Share.</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_FC9F5ED42C8A._tcp</string>
+  </array>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key>
+      <string>com.quickshareplus.desktop.share</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>quickshareplus</string>
+      </array>
+    </dict>
+  </array>
+</dict>
+</plist>

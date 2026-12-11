@@ -12,10 +12,90 @@ use std::sync::atomic::Ordering;
 use qsp_core::{ManagerConfig, QuickShareManager, VisibilityMode};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, RunEvent, WindowEvent};
+use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
-use crate::state::{AppSettings, AppState, AutoCopyMode, RwLockExt};
+use crate::state::{AppSettings, AppState, AutoCopyMode, MutexExt, RwLockExt, ShareHandoff};
+
+#[cfg(target_os = "macos")]
+fn parse_opened_urls(urls: &[tauri::Url]) -> Option<ShareHandoff> {
+    let mut files: Vec<String> = Vec::new();
+    let mut text_parts: Vec<String> = Vec::new();
+
+    for url in urls {
+        match url.scheme() {
+            "quickshareplus" if url.host_str() == Some("share") => {
+                for (k, v) in url.query_pairs() {
+                    match k.as_ref() {
+                        "handoff" => {
+                            let path = std::path::PathBuf::from(v.as_ref());
+                            if let Ok(raw) = std::fs::read_to_string(&path) {
+                                if let Ok(payload) = serde_json::from_str::<ShareHandoff>(&raw) {
+                                    files.extend(payload.files);
+                                    if let Some(t) = payload.text {
+                                        if !t.trim().is_empty() {
+                                            text_parts.push(t);
+                                        }
+                                    }
+                                }
+                                let _ = std::fs::remove_file(&path);
+                            }
+                        }
+                        "file" if !v.is_empty() => files.push(v.into_owned()),
+                        "text" if !v.trim().is_empty() => text_parts.push(v.into_owned()),
+                        _ => {}
+                    }
+                }
+            }
+            "file" => {
+                if let Ok(path) = url.to_file_path() {
+                    if let Some(s) = path.to_str() {
+                        files.push(s.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if files.is_empty() && text_parts.is_empty() {
+        return None;
+    }
+
+    Some(ShareHandoff {
+        files,
+        text: if text_parts.is_empty() {
+            None
+        } else {
+            Some(text_parts.join("\n"))
+        },
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn handle_opened_urls(app: &tauri::AppHandle, urls: Vec<tauri::Url>) {
+    let Some(handoff) = parse_opened_urls(&urls) else {
+        return;
+    };
+    {
+        let st = app.state::<AppState>();
+        let mut slot = st.pending_share.lock_safe();
+        match slot.as_mut() {
+            Some(existing) => {
+                existing.files.extend(handoff.files.clone());
+                if let Some(ref t) = handoff.text {
+                    existing.text = Some(match existing.text.take() {
+                        Some(prev) => format!("{prev}\n{t}"),
+                        None => t.clone(),
+                    });
+                }
+            }
+            None => *slot = Some(handoff.clone()),
+        }
+    }
+    popover::show_popover(app);
+    let _ = app.emit_to("popover", "qsp:share-handoff", &handoff);
+}
 
 pub(crate) fn should_auto_copy_inbound(
     mode: AutoCopyMode,
@@ -307,6 +387,7 @@ pub fn run() {
             commands::pick_download_dir,
             commands::get_launch_at_login,
             commands::set_launch_at_login,
+            commands::take_pending_share,
             commands::quit_app,
         ])
         .build(tauri::generate_context!())
@@ -321,6 +402,10 @@ pub fn run() {
                     #[cfg(target_os = "macos")]
                     RunEvent::Reopen { .. } => {
                         commands::show_full_window(app);
+                    }
+                    #[cfg(target_os = "macos")]
+                    RunEvent::Opened { urls } => {
+                        handle_opened_urls(app, urls);
                     }
                     _ => {}
                 }

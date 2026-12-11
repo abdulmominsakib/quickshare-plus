@@ -20,6 +20,7 @@ import {
   listenEvents,
   listenOutboundStarted,
   listenPrefillText,
+  listenShareHandoff,
   listenSettingsUpdated,
   listenTrustedUpdated,
   writeClipboardText,
@@ -444,6 +445,42 @@ export function App() {
 
   const stagePathsRef = useRef(stagePaths);
   stagePathsRef.current = stagePaths;
+
+  useEffect(() => {
+    if (activeShell !== "popover") return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+
+    const applyHandoff = (payload: { files: string[]; text: string | null } | null) => {
+      if (!payload || disposed) return;
+      if (payload.files.length > 0) {
+        void stagePathsRef.current(payload.files);
+      } else if (payload.text) {
+        setPrefillText({ text: payload.text, nonce: Date.now() });
+        setActiveTab("send");
+      }
+    };
+
+    const drainPending = () => {
+      api
+        .takePendingShare()
+        .then((payload) => applyHandoff(payload))
+        .catch(() => {});
+    };
+
+    drainPending();
+    listenShareHandoff(() => {
+      drainPending();
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [activeShell]);
 
   useEffect(() => {
     let disposed = false;

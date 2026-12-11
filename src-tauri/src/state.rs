@@ -218,6 +218,15 @@ impl From<&CompletedTransfer> for HistoryEntry {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareHandoff {
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppStateSnapshot {
@@ -244,6 +253,8 @@ pub struct AppState {
     pub tray_rect: Mutex<Option<TrayRect>>,
     /// Outbound transfers started via the quick-clipboard flow (for the "copied" sound).
     pub quick_clip_ids: Mutex<HashSet<String>>,
+    /// Pending payload from the macOS Share Extension (drained on cold start or event).
+    pub pending_share: Mutex<Option<ShareHandoff>>,
     persist_lock: Mutex<()>,
 }
 
@@ -274,6 +285,7 @@ impl AppState {
             last_blur_hide_ms: AtomicU64::new(0),
             tray_rect: Mutex::new(None),
             quick_clip_ids: Mutex::new(HashSet::new()),
+            pending_share: Mutex::new(None),
             persist_lock: Mutex::new(()),
         }
     }

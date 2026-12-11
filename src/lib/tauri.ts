@@ -47,6 +47,19 @@ export async function listenSettingsUpdated(cb: (settings: AppSettings) => void)
   return listen<AppSettings>("qsp:settings-updated", (event) => cb(event.payload));
 }
 
+export interface ShareHandoff {
+  files: string[];
+  text: string | null;
+}
+
+export async function listenShareHandoff(
+  cb: (payload: ShareHandoff) => void
+): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<ShareHandoff>("qsp:share-handoff", (event) => cb(event.payload));
+}
+
 export async function listenPrefillText(
   cb: (payload: { text: string; reason: string }) => void
 ): Promise<() => void> {
@@ -150,6 +163,7 @@ export async function listenPopoverShown(cb: () => void): Promise<() => void> {
 export const api = {
   getLaunchAtLogin: () => invoke<boolean>("get_launch_at_login"),
   setLaunchAtLogin: (enabled: boolean) => invoke<boolean>("set_launch_at_login", { enabled }),
+  takePendingShare: () => invoke<ShareHandoff | null>("take_pending_share"),
   quitApp: () => invoke<void>("quit_app"),
   getAppState: () => invoke<AppStateSnapshot>("get_app_state"),
   setTrayActivity: (activity: TrayActivityState) =>
@@ -357,6 +371,8 @@ function mockInvoke<T>(cmd: string, args?: Record<string, unknown>): T {
         text: "https://quickshare.google",
         message: "Sending clipboard to Pixel 9 Pro",
       } as T;
+    case "take_pending_share":
+      return null as T;
     case "get_history":
       return mockHistory as T;
     default:

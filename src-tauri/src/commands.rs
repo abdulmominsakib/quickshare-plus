@@ -894,6 +894,11 @@ mod tests {
 }
 
 #[tauri::command]
+pub fn take_pending_share(state: State<'_, AppState>) -> Option<crate::state::ShareHandoff> {
+    state.pending_share.lock_safe().take()
+}
+
+#[tauri::command]
 pub fn get_launch_at_login(app: AppHandle) -> Result<bool, String> {
     use tauri_plugin_autostart::ManagerExt;
     app.autolaunch().is_enabled().map_err(|e| e.to_string())
