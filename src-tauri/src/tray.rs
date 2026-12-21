@@ -9,22 +9,19 @@ use tauri::{AppHandle, Manager};
 use crate::state::{AppState, RwLockExt, TrayActivityState, TransferFlow};
 use crate::tray_icons as icons;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 enum Kind {
     Idle,
     Paused,
     Pending,
     Progress(TransferFlow, u8),
     Breathing,
-    Done,
-    Failed,
+    Flash { ok: bool, label: String },
 }
 
 struct Frames {
     idle: Image<'static>,
     paused: Image<'static>,
-    done: Image<'static>,
-    failed: Image<'static>,
     pending: Vec<Image<'static>>,
     breathing: Vec<Image<'static>>,
 }
@@ -34,14 +31,12 @@ impl Frames {
         Self {
             idle: icons::idle_icon(),
             paused: icons::paused_icon(),
-            done: icons::check_icon(),
-            failed: icons::alert_icon(),
             pending: (0..icons::PENDING_FRAMES).map(icons::pending_frame).collect(),
             breathing: (0..icons::BREATHING_FRAMES).map(icons::breathing_frame).collect(),
         }
     }
 
-    fn count(&self, kind: Kind) -> usize {
+    fn count(&self, kind: &Kind) -> usize {
         match kind {
             Kind::Pending => self.pending.len(),
             Kind::Breathing => self.breathing.len(),
@@ -49,17 +44,20 @@ impl Frames {
         }
     }
 
-    fn image(&self, kind: Kind, idx: usize) -> Image<'static> {
+    fn image(&self, kind: &Kind, idx: usize) -> Image<'static> {
         match kind {
             Kind::Idle => self.idle.clone(),
             Kind::Paused => self.paused.clone(),
-            Kind::Done => self.done.clone(),
-            Kind::Failed => self.failed.clone(),
             Kind::Pending => self.pending[idx].clone(),
-            Kind::Progress(direction, percent) => icons::progress_ring_icon(percent, direction),
+            Kind::Progress(direction, percent) => icons::progress_pill_icon(*percent, *direction),
             Kind::Breathing => self.breathing[idx].clone(),
+            Kind::Flash { ok, label } => icons::flash_pill_icon(*ok, label),
         }
     }
+}
+
+fn is_templated(kind: &Kind) -> bool {
+    !matches!(kind, Kind::Progress(..) | Kind::Flash { .. })
 }
 
 fn plan(state: &TrayActivityState) -> (Kind, String) {
@@ -69,21 +67,21 @@ fn plan(state: &TrayActivityState) -> (Kind, String) {
         TrayActivityState::PendingIncoming { .. } => (Kind::Pending, " Incoming".into()),
         TrayActivityState::Transferring {
             percent, direction, ..
-        } => {
-            let pct = (*percent).min(100);
-            (Kind::Progress(*direction, pct), format!(" {pct}%"))
-        }
+        } => (Kind::Progress(*direction, (*percent).min(100)), String::new()),
         TrayActivityState::Discovering { .. } | TrayActivityState::UsbBusy { .. } => {
             (Kind::Breathing, String::new())
         }
         TrayActivityState::Flash { label, ok } => (
-            if *ok { Kind::Done } else { Kind::Failed },
-            format!(" {label}"),
+            Kind::Flash {
+                ok: *ok,
+                label: label.clone(),
+            },
+            String::new(),
         ),
     }
 }
 
-fn interval(kind: Kind) -> Option<Duration> {
+fn interval(kind: &Kind) -> Option<Duration> {
     match kind {
         Kind::Pending => Some(Duration::from_millis(90)),
         Kind::Breathing => Some(Duration::from_millis(100)),
@@ -102,16 +100,21 @@ pub fn spawn_driver(handle: AppHandle, tray_id: tauri::tray::TrayIconId) {
         loop {
             let snapshot = handle.state::<AppState>().tray_state.read_safe().clone();
             let (kind, title) = plan(&snapshot);
-            if last_kind != Some(kind) {
+            if last_kind.as_ref() != Some(&kind) {
                 frame = 0;
-                last_kind = Some(kind);
+                last_kind = Some(kind.clone());
             }
-            let idx = frame % frames.count(kind);
+            let idx = frame % frames.count(&kind);
 
             if let Some(tray) = handle.tray_by_id(&tray_id) {
-                if last_icon != Some((kind, idx)) {
-                    let _ = tray.set_icon_templated(Some(frames.image(kind, idx)));
-                    last_icon = Some((kind, idx));
+                let icon_key = (kind.clone(), idx);
+                if last_icon.as_ref() != Some(&icon_key) {
+                    if is_templated(&kind) {
+                        let _ = tray.set_icon_templated(Some(frames.image(&kind, idx)));
+                    } else {
+                        let _ = tray.set_icon(Some(frames.image(&kind, idx)));
+                    }
+                    last_icon = Some(icon_key);
                 }
                 if last_title.as_deref() != Some(title.as_str()) {
                     let _ = tray.set_title(Some(title.as_str()));
@@ -120,7 +123,7 @@ pub fn spawn_driver(handle: AppHandle, tray_id: tauri::tray::TrayIconId) {
             }
 
             let st = handle.state::<AppState>();
-            match interval(kind) {
+            match interval(&kind) {
                 Some(d) => {
                     tokio::select! {
                         _ = tokio::time::sleep(d) => frame = frame.wrapping_add(1),
