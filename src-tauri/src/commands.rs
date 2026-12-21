@@ -673,6 +673,181 @@ pub fn reveal_in_finder(app: AppHandle, path: PathBuf) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn reveal_items_in_finder(app: AppHandle, paths: Vec<PathBuf>) -> Result<(), String> {
+    let existing: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
+    if existing.is_empty() {
+        return Err("File or folder no longer exists on disk.".into());
+    }
+    app.opener()
+        .reveal_items_in_dir(&existing)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn open_paths(app: AppHandle, paths: Vec<PathBuf>) -> Result<(), String> {
+    let existing: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
+    if existing.is_empty() {
+        return Err("File or folder no longer exists on disk.".into());
+    }
+    if existing.len() > 5 {
+        return app
+            .opener()
+            .reveal_items_in_dir(&existing)
+            .map_err(|e| e.to_string());
+    }
+    for p in existing {
+        app.opener()
+            .open_path(p.to_string_lossy().into_owned(), None::<&str>)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn load_image_png_bytes(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::process::{Command, Stdio};
+
+    const MAX_DIRECT_PNG_BYTES: u64 = 30 * 1024 * 1024;
+    const MAX_CONVERTED_PNG_BYTES: usize = 40 * 1024 * 1024;
+
+    let is_png = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+    if is_png {
+        let len = std::fs::metadata(path).ok()?.len();
+        if len > 0 && len <= MAX_DIRECT_PNG_BYTES {
+            return std::fs::read(path).ok();
+        }
+        return None;
+    }
+
+    let tmp_png = std::env::temp_dir().join(format!("qsp-copy-{}.png", uuid::Uuid::new_v4()));
+    let status = Command::new("/usr/bin/sips")
+        .args(["-s", "format", "png"])
+        .arg(path)
+        .arg("--out")
+        .arg(&tmp_png)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    let result = if status.is_ok_and(|s| s.success()) {
+        std::fs::read(&tmp_png).ok().and_then(|bytes| {
+            if !bytes.is_empty() && bytes.len() <= MAX_CONVERTED_PNG_BYTES {
+                Some(bytes)
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    let _ = std::fs::remove_file(&tmp_png);
+    result
+}
+
+#[tauri::command]
+pub async fn copy_files_to_clipboard(app: AppHandle, paths: Vec<PathBuf>) -> Result<(), String> {
+    let existing: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
+    if existing.is_empty() {
+        return Err("File no longer exists on disk.".into());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let single_image_png = if existing.len() == 1 && crate::banner::is_image_path(&existing[0]) {
+            let img_path = existing[0].clone();
+            tokio::task::spawn_blocking(move || load_image_png_bytes(&img_path))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        let paths_for_main = existing;
+        let dispatch_res = app.run_on_main_thread(move || {
+            use objc2::runtime::ProtocolObject;
+            use objc2_app_kit::{
+                NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardTypePNG,
+                NSPasteboardWriting,
+            };
+            use objc2_foundation::{NSArray, NSData, NSString, NSURL};
+
+            let pasteboard = NSPasteboard::generalPasteboard();
+            pasteboard.clearContents();
+
+            let ok = if paths_for_main.len() == 1 && single_image_png.is_some() {
+                let path_str = paths_for_main[0].to_string_lossy();
+                let ns_path = NSString::from_str(&path_str);
+                let file_url = NSURL::fileURLWithPath(&ns_path);
+                let item = NSPasteboardItem::new();
+                if let Some(url_str) = file_url.absoluteString() {
+                    let _ = unsafe { item.setString_forType(&url_str, NSPasteboardTypeFileURL) };
+                }
+                if let Some(bytes) = single_image_png {
+                    let data = NSData::with_bytes(&bytes);
+                    let _ = unsafe { item.setData_forType(&data, NSPasteboardTypePNG) };
+                }
+                let writer = ProtocolObject::<dyn NSPasteboardWriting>::from_retained(item);
+                let array = NSArray::from_retained_slice(&[writer]);
+                pasteboard.writeObjects(&array)
+            } else {
+                let writers: Vec<objc2::rc::Retained<ProtocolObject<dyn NSPasteboardWriting>>> =
+                    paths_for_main
+                        .iter()
+                        .map(|p| {
+                            let ns_path = NSString::from_str(&p.to_string_lossy());
+                            let url = NSURL::fileURLWithPath(&ns_path);
+                            ProtocolObject::<dyn NSPasteboardWriting>::from_retained(url)
+                        })
+                        .collect();
+                let array = NSArray::from_retained_slice(&writers);
+                pasteboard.writeObjects(&array)
+            };
+
+            let _ = tx.send(if ok {
+                Ok(())
+            } else {
+                Err("Failed to copy files to clipboard.".into())
+            });
+        });
+        if let Err(e) = dispatch_res {
+            return Err(format!("Failed to access clipboard: {e}"));
+        }
+        rx.await
+            .map_err(|_| "Clipboard operation was interrupted.".to_string())??;
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let joined = existing
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.clipboard()
+            .write_text(joined)
+            .map_err(|e| e.to_string())?;
+    }
+
+    crate::sounds::play(&app, "copied");
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_active_banner(state: State<'_, AppState>) -> Option<crate::banner::CompletionBanner> {
+    state.active_banner.lock_safe().clone()
+}
+
+#[tauri::command]
+pub fn dismiss_banner(app: AppHandle) {
+    crate::banner::hide_banner(&app);
+}
+
+#[tauri::command]
 pub fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
     let parsed = url.trim();
     if !(parsed.starts_with("https://") || parsed.starts_with("http://")) {

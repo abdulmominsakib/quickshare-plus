@@ -3620,9 +3620,11 @@ dependencies = [
 name = "quickshare-plus"
 version = "1.5.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "objc2",
  "objc2-app-kit",
+ "objc2-foundation",
  "qsp-core",
  "serde",
  "serde_json",

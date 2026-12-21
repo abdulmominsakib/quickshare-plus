@@ -1,6 +1,7 @@
 import type {
   AppSettings,
   AppStateSnapshot,
+  CompletionBanner,
   DeviceType,
   DoctorReport,
   HistoryEntry,
@@ -160,6 +161,15 @@ export async function listenPopoverShown(cb: () => void): Promise<() => void> {
   return listen("qsp:popover-shown", () => cb());
 }
 
+/** Fired by the backend when an inbound transfer completes and the banner updates. */
+export async function listenBannerShow(
+  cb: (banner: CompletionBanner) => void
+): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<CompletionBanner>("qsp:banner-show", (event) => cb(event.payload));
+}
+
 export const api = {
   getLaunchAtLogin: () => invoke<boolean>("get_launch_at_login"),
   setLaunchAtLogin: (enabled: boolean) => invoke<boolean>("set_launch_at_login", { enabled }),
@@ -201,6 +211,11 @@ export const api = {
   getHistory: () => invoke<HistoryEntry[]>("get_history"),
   clearHistory: () => invoke<void>("clear_history"),
   revealInFinder: (path: string) => invoke<void>("reveal_in_finder", { path }),
+  revealItemsInFinder: (paths: string[]) => invoke<void>("reveal_items_in_finder", { paths }),
+  openPaths: (paths: string[]) => invoke<void>("open_paths", { paths }),
+  copyFilesToClipboard: (paths: string[]) => invoke<void>("copy_files_to_clipboard", { paths }),
+  getActiveBanner: () => invoke<CompletionBanner | null>("get_active_banner"),
+  dismissBanner: () => invoke<void>("dismiss_banner"),
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
   runConnectionDoctor: () => invoke<DoctorReport>("run_connection_doctor"),
   usbScanDevices: () => invoke<UsbScanResult>("usb_scan_devices"),
@@ -373,6 +388,27 @@ function mockInvoke<T>(cmd: string, args?: Record<string, unknown>): T {
       } as T;
     case "take_pending_share":
       return null as T;
+    case "get_active_banner":
+      return {
+        id: "mock-banner-1",
+        title: "QuickShare+ Complete",
+        subtitle: "Received a photo from Pixel 9 Pro",
+        deviceName: "Pixel 9 Pro",
+        deviceType: "phone",
+        savedPaths: ["/Users/sakib/Downloads/QuickShare+/IMG_2026_48MP.jpg"],
+        textContent: null,
+        textKind: null,
+        textIsSensitive: false,
+        autoCopied: false,
+        thumbnailDataUrl: null,
+        mediaKind: "photo",
+        itemCount: 1,
+      } as T;
+    case "dismiss_banner":
+    case "reveal_items_in_finder":
+    case "open_paths":
+    case "copy_files_to_clipboard":
+      return undefined as T;
     case "get_history":
       return mockHistory as T;
     default:

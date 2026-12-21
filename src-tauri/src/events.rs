@@ -197,31 +197,17 @@ fn handle_event(handle: &AppHandle, ev: &mut QspEvent) {
             }
 
             if st.settings.read_safe().notifications_enabled {
-                let title = format!("QuickShare+ • {}", completed.device_name);
-                let body = if completed.auto_copied {
-                    let preview: String = completed
-                        .text_content
-                        .as_deref()
-                        .unwrap_or("")
-                        .chars()
-                        .take(80)
-                        .collect();
-                    format!("Copied to clipboard: {preview}")
-                } else if completed.direction == TransferDirection::Inbound
-                    && completed.text_content.is_some()
-                    && completed.text_is_sensitive
-                {
-                    "Received sensitive text (not auto-copied)".to_string()
-                } else if completed.direction == TransferDirection::Outbound
-                    && completed.text_content.is_some()
-                {
-                    format!("Sent clipboard text to {}", completed.device_name)
-                } else if let Some(txt) = &completed.text_content {
-                    format!("Received text: {}", txt.chars().take(80).collect::<String>())
+                if completed.direction == TransferDirection::Inbound {
+                    crate::banner::present_completed(handle.clone(), completed.clone());
                 } else {
-                    format!("{} item(s) transferred", completed.saved_paths.len())
-                };
-                let _ = handle.notification().builder().title(title).body(body).show();
+                    let title = format!("QuickShare+ • {}", completed.device_name);
+                    let body = if completed.text_content.is_some() {
+                        format!("Sent clipboard text to {}", completed.device_name)
+                    } else {
+                        format!("{} item(s) transferred", completed.saved_paths.len())
+                    };
+                    let _ = handle.notification().builder().title(title).body(body).show();
+                }
             }
         }
         QspEvent::TransferFailed {

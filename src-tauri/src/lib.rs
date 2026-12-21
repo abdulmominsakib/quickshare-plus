@@ -1,3 +1,4 @@
+mod banner;
 mod commands;
 mod events;
 mod popover;
@@ -281,6 +282,7 @@ pub fn run() {
                 .build(app)?;
 
             tray::spawn_driver(app.handle().clone(), tray.id().clone());
+            banner::configure_banner_window(app.handle());
 
             #[cfg(all(target_os = "macos", not(debug_assertions)))]
             {
@@ -346,6 +348,10 @@ pub fn run() {
                 let _ = window.hide();
                 api.prevent_close();
             }
+            ("notification", WindowEvent::CloseRequested { api, .. }) => {
+                let _ = window.hide();
+                api.prevent_close();
+            }
             _ => {}
         })
         .invoke_handler(tauri::generate_handler![
@@ -374,6 +380,11 @@ pub fn run() {
             commands::get_history,
             commands::clear_history,
             commands::reveal_in_finder,
+            commands::reveal_items_in_finder,
+            commands::open_paths,
+            commands::copy_files_to_clipboard,
+            commands::get_active_banner,
+            commands::dismiss_banner,
             commands::open_external_url,
             commands::run_connection_doctor,
             commands::usb_scan_devices,

@@ -104,6 +104,22 @@ export interface HistoryEntry {
   timestamp: string;
 }
 
+export interface CompletionBanner {
+  id: string;
+  title: string;
+  subtitle: string;
+  deviceName: string;
+  deviceType: DeviceType;
+  savedPaths: string[];
+  textContent?: string | null;
+  textKind?: TextKind | null;
+  textIsSensitive: boolean;
+  autoCopied: boolean;
+  thumbnailDataUrl?: string | null;
+  mediaKind: "photo" | "video" | "audio" | "pdf" | "archive" | "url" | "text" | "file";
+  itemCount: number;
+}
+
 export interface AppSettings {
   deviceName: string;
   downloadDir: string;

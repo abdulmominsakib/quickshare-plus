@@ -96,6 +96,60 @@ body,
   transform-origin: 70% 0;
 }
 
+/* AirDrop-style floating completion banner (native hudWindow vibrancy behind it) */
+.cu-banner {
+  background: rgba(246, 246, 248, 0.24);
+  border-radius: 20px;
+  overflow: hidden;
+  box-shadow: inset 0 0 0 0.5px var(--hairline-inset);
+  font-size: 13px;
+  line-height: 1.25;
+}
+:root[data-theme="dark"] .cu-banner {
+  background: rgba(28, 28, 30, 0.22);
+}
+
+.cu-banner-btn {
+  display: inline-flex;
+  height: 34px;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 0 10px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  background: rgba(60, 60, 67, 0.14);
+  color: var(--text-primary);
+  box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.06);
+  transition: background-color 0.14s var(--ease-spring), transform 0.12s var(--ease-spring),
+    color 0.14s ease;
+}
+.cu-banner-btn:hover {
+  background: rgba(60, 60, 67, 0.22);
+}
+.cu-banner-btn:active {
+  transform: scale(0.97);
+}
+:root[data-theme="dark"] .cu-banner-btn {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.08);
+}
+:root[data-theme="dark"] .cu-banner-btn:hover {
+  background: rgba(255, 255, 255, 0.22);
+}
+.cu-banner-btn-copied,
+:root[data-theme="dark"] .cu-banner-btn-copied {
+  background: color-mix(in srgb, var(--green) 24%, transparent);
+  color: var(--green);
+}
+.cu-banner-btn-copied:hover,
+:root[data-theme="dark"] .cu-banner-btn-copied:hover {
+  background: color-mix(in srgb, var(--green) 32%, transparent);
+}
+
 .cu-sidebar {
   background: var(--bg-sidebar);
   backdrop-filter: blur(32px) saturate(180%);

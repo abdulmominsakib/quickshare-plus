@@ -255,6 +255,10 @@ pub struct AppState {
     pub quick_clip_ids: Mutex<HashSet<String>>,
     /// Pending payload from the macOS Share Extension (drained on cold start or event).
     pub pending_share: Mutex<Option<ShareHandoff>>,
+    /// Currently displayed AirDrop-style completion banner.
+    pub active_banner: Mutex<Option<crate::banner::CompletionBanner>>,
+    /// Monotonic generation counter to guard fade-out hide timers against re-show races.
+    pub banner_gen: AtomicU64,
     persist_lock: Mutex<()>,
 }
 
@@ -286,6 +290,8 @@ impl AppState {
             tray_rect: Mutex::new(None),
             quick_clip_ids: Mutex::new(HashSet::new()),
             pending_share: Mutex::new(None),
+            active_banner: Mutex::new(None),
+            banner_gen: AtomicU64::new(0),
             persist_lock: Mutex::new(()),
         }
     }

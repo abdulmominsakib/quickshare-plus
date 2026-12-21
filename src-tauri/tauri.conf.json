@@ -47,6 +47,26 @@
         "windowEffects": {
           "effects": ["sidebar"]
         }
+      },
+      {
+        "label": "notification",
+        "title": "QuickShare+ Notification",
+        "url": "index.html?mode=notification",
+        "width": 388,
+        "height": 134,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false,
+        "shadow": true,
+        "focus": false,
+        "windowEffects": {
+          "effects": ["hudWindow"],
+          "state": "active",
+          "radius": 20.0
+        }
       }
     ],
     "security": {
