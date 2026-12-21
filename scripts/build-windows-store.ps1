@@ -1,7 +1,7 @@
 param(
-    [string]$PackageName = "QuickSharePlus",
-    [string]$Publisher = "CN=abdulmominsakib",
-    [string]$PublisherDisplayName = "QuickShare+",
+    [string]$PackageName = "momin.pro.QuickShare",
+    [string]$Publisher = "CN=B975B7B4-D142-41C3-A27E-FDBE33D042D9",
+    [string]$PublisherDisplayName = "momin.pro",
     [string]$OutputDir = "release",
     [switch]$SkipBuild
 )

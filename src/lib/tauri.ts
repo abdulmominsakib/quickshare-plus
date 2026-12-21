@@ -247,10 +247,13 @@ export const api = {
   pickDownloadDir: () => invoke<string | null>("pick_download_dir"),
 };
 
-// Browser preview fallback
+// Browser preview fallback (OS-aware)
+const previewIsWin = detectPlatform() === "windows";
 const mockSettings: AppSettings = {
-  deviceName: "Sakib's MacBook Pro",
-  downloadDir: "/Users/sakib/Downloads/QuickShare+",
+  deviceName: previewIsWin ? "Windows PC" : "Sakib's MacBook Pro",
+  downloadDir: previewIsWin
+    ? "C:\\Users\\Demo\\Downloads\\QuickShare+"
+    : "/Users/sakib/Downloads/QuickShare+",
   visibility: "everyone",
   autoAcceptTrusted: true,
   autoAcceptQr: true,
@@ -341,7 +344,9 @@ function mockInvoke<T>(cmd: string, args?: Record<string, unknown>): T {
         qrUrl: "https://quickshare.google/qrcode#key=AAB4K9fP1s2L3m4N5o6P7q8R9s0T1u2V3w4X5y6Z7a8B9c0",
         advertisingTokenHex: "0f1e2d3c4b5a6978",
       } as T;
-    case "run_connection_doctor":
+    case "run_connection_doctor": {
+      const adbPath = previewIsWin ? "C:\\platform-tools\\adb.exe" : "/opt/homebrew/bin/adb";
+      const ifaceIp = previewIsWin ? "Wi-Fi: 192.168.1.15" : "en0: 192.168.1.15";
       return {
         checkedAt: new Date().toISOString(),
         deviceName: mockSettings.deviceName,
@@ -349,23 +354,24 @@ function mockInvoke<T>(cmd: string, args?: Record<string, unknown>): T {
         listenPort: 54321,
         visibility: "everyone",
         mdnsActive: true,
-        localIps: ["en0: 192.168.1.15"],
+        localIps: [ifaceIp],
         downloadDir: mockSettings.downloadDir,
         freeDiskBytes: 420 * 1024 * 1024 * 1024,
         adbAvailable: true,
-        adbPath: "/opt/homebrew/bin/adb",
+        adbPath,
         checks: [
           { id: "network", label: "Local Network Interfaces", status: "ok", detail: "1 active interface(s) ready" },
           { id: "tcp", label: "Quick Share TCP Listener", status: "ok", detail: "Listening on 0.0.0.0:54321" },
           { id: "mdns", label: "mDNS Service Discovery", status: "ok", detail: "Advertising _FC9F5ED42C8A._tcp.local." },
           { id: "storage", label: "Download Folder & Disk Space", status: "ok", detail: "420.00 GB free" },
-          { id: "usb", label: "Android USB / ADB Bridge", status: "ok", detail: "ADB ready at /opt/homebrew/bin/adb" },
+          { id: "usb", label: "Android USB / ADB Bridge", status: "ok", detail: `ADB ready at ${adbPath}` },
         ],
       } as T;
+    }
     case "usb_scan_devices":
       return {
         adbAvailable: true,
-        adbPath: "/opt/homebrew/bin/adb",
+        adbPath: previewIsWin ? "C:\\platform-tools\\adb.exe" : "/opt/homebrew/bin/adb",
         devices: [
           {
             serial: "38121FDH3000AB",

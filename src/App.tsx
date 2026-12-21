@@ -65,10 +65,13 @@ function isCancelMessage(msg: string): boolean {
 type PreviewMenuBarMode = "idle" | "scanning" | "transferring" | "incoming";
 
 export function App() {
-  const queryMode =
-    typeof window !== "undefined"
-      ? new URLSearchParams(window.location.search).get("mode")
-      : null;
+  const queryParams =
+    typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+  const queryMode = queryParams?.get("mode") ?? null;
+  const queryTab = !isTauri() ? (queryParams?.get("tab") as NavTab | null) : null;
+  const queryTheme = !isTauri()
+    ? (queryParams?.get("theme") as "light" | "dark" | null)
+    : null;
 
   const [previewShell, setPreviewShell] = useState<"popover" | "window">(
     queryMode === "window" ? "window" : "popover"
@@ -82,7 +85,7 @@ export function App() {
     : previewShell;
 
   const [platform, setPlatform] = useState<Platform>(() => detectPlatform());
-  const [activeTab, setActiveTab] = useState<NavTab>("receive");
+  const [activeTab, setActiveTab] = useState<NavTab>(queryTab ?? "receive");
   const [settings, setSettings] = useState<AppSettings>({
     deviceName: deviceNoun(detectPlatform()),
     downloadDir: "",
@@ -92,7 +95,7 @@ export function App() {
     notificationsEnabled: true,
     soundEnabled: true,
     showInDock: false,
-    appearance: "system",
+    appearance: queryTheme ?? "system",
     favoriteDeviceIds: [],
     autoCopyClipboard: "trusted_only",
     skipSensitiveClipboard: true,
@@ -241,8 +244,10 @@ export function App() {
         const snap = await api.getAppState();
         hydratedRef.current = true;
         if (snap.platform) setPlatform(normalizePlatform(snap.platform));
-        settingsRef.current = snap.settings;
-        setSettings(snap.settings);
+        settingsRef.current = queryTheme
+          ? { ...snap.settings, appearance: queryTheme }
+          : snap.settings;
+        setSettings(settingsRef.current);
         setListenPort(snap.listenPort);
         setTrustedDevices(snap.trustedDevices);
         setHistory(snap.history);
