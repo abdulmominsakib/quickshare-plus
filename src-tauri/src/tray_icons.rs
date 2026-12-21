@@ -307,11 +307,11 @@ fn composite_white_text(rgba: &mut [u8], w: u32, h: u32, text: &str, slot_x: f64
 #[cfg(not(target_os = "macos"))]
 fn composite_white_text(_rgba: &mut [u8], _w: u32, _h: u32, _text: &str, _slot_x: f64, _slot_w: f64) {}
 
-/// Fixed-width brand blue transfer pill with white circular progress ring, direction arrow,
+/// Fixed-width black transfer pill with white circular progress ring, direction arrow,
 /// and monospaced-digit percentage label (`0%`–`100%`).
 pub fn progress_pill_icon(percent: u8, direction: crate::state::TransferFlow) -> Image<'static> {
-    const TOP_RGB: [f32; 3] = [0x18 as f32 / 255.0, 0x88 as f32 / 255.0, 1.0];
-    const BOT_RGB: [f32; 3] = [0x00 as f32 / 255.0, 0x6E as f32 / 255.0, 0xE6 as f32 / 255.0];
+    const TOP_RGB: [f32; 3] = [0x16 as f32 / 255.0, 0x16 as f32 / 255.0, 0x18 as f32 / 255.0];
+    const BOT_RGB: [f32; 3] = [0x08 as f32 / 255.0, 0x08 as f32 / 255.0, 0x0A as f32 / 255.0];
     const HALF_W: f32 = 2.1;
     const TRACK_ALPHA: f32 = 0.30;
     const INNER_STROKE_R: f32 = 1.45;
@@ -477,7 +477,7 @@ mod tests {
     }
 
     #[test]
-    fn progress_pill_has_fixed_size_and_brand_blue_fill() {
+    fn progress_pill_has_fixed_size_and_black_fill() {
         let mut prev_bytes = None;
         for pct in [0u8, 20, 87, 100] {
             let recv = progress_pill_icon(pct, TransferFlow::Receiving);
@@ -490,10 +490,13 @@ mod tests {
             // Corner outside the capsule must remain transparent.
             assert_eq!(pixel(&recv, 0, 0)[3], 0);
 
-            // Inside the pill away from glyph/text should be brand blue (b > r).
+            // Inside the pill away from glyph/text should be black.
             let bg = pixel(&recv, 140, 22);
             assert_eq!(bg[3], 255);
-            assert!(bg[2] > bg[0], "expected blue fill at {pct}%, got {bg:?}");
+            assert!(
+                bg[0] < 32 && bg[1] < 32 && bg[2] < 32,
+                "expected black fill at {pct}%, got {bg:?}"
+            );
 
             // Sending and receiving inner arrows must differ.
             assert_ne!(recv.rgba(), send.rgba());
