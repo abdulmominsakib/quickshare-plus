@@ -95,46 +95,67 @@ pub fn paused_icon() -> Image<'static> {
     })
 }
 
-pub const TRANSFER_FRAMES: usize = 12;
 pub const PENDING_FRAMES: usize = 8;
 pub const BREATHING_FRAMES: usize = 12;
 
-const DIM: f32 = 0.28;
-const SHAFT_BASE: f32 = 0.5;
+/// Circular progress ring with centered directional arrow (↓ receiving, ↑ sending).
+/// Rendered as a 4x supersampled monochrome template image so macOS tints it automatically.
+pub fn progress_ring_icon(percent: u8, direction: crate::state::TransferFlow) -> Image<'static> {
+    const CX: f32 = 22.0;
+    const CY: f32 = 22.0;
+    const R: f32 = 16.5;
+    const HALF_W: f32 = 2.6;
+    const TRACK_ALPHA: f32 = 0.24;
+    const INNER_STROKE_R: f32 = 1.85;
 
-/// Moving highlight along a shaft: `t` in 0..1 is the loop phase, `forward` picks direction.
-fn streak(x: f32, x0: f32, x1: f32, t: f32, forward: bool) -> f32 {
-    let span = x1 - x0 + 16.0;
-    let c = if forward {
-        x0 - 8.0 + span * t
-    } else {
-        x1 + 8.0 - span * t
-    };
-    let d = (x - c) / 4.8;
-    SHAFT_BASE + (1.0 - SHAFT_BASE) * (-d * d).exp()
-}
+    let pct = percent.min(100);
+    let sweep = (pct as f32 / 100.0) * TAU;
+    let end_x = CX + R * sweep.sin();
+    let end_y = CY - R * sweep.cos();
 
-/// Sending: the upper (right-pointing) arrow streaks to the right, lower arrow is dimmed.
-pub fn sending_frame(frame: usize) -> Image<'static> {
-    let t = (frame % TRANSFER_FRAMES) as f32 / TRANSFER_FRAMES as f32;
     render_aa(move |x, y| {
-        let up = arrow(x, y, UP_SHAFT, UP_BARB, 1.0, |px| {
-            streak(px, UP_SHAFT.0, UP_SHAFT.2, t, true)
-        });
-        let low = arrow(x, y, LOW_SHAFT, LOW_BARB, DIM, |_| DIM);
-        up.max(low)
-    })
-}
+        let dx = x - CX;
+        let dy = y - CY;
+        let r = (dx * dx + dy * dy).sqrt();
+        let on_ring = (r - R).abs() <= HALF_W;
 
-/// Receiving: the lower (left-pointing) arrow streaks to the left, upper arrow is dimmed.
-pub fn receiving_frame(frame: usize) -> Image<'static> {
-    let t = (frame % TRANSFER_FRAMES) as f32 / TRANSFER_FRAMES as f32;
-    render_aa(move |x, y| {
-        let low = arrow(x, y, LOW_SHAFT, LOW_BARB, 1.0, |px| {
-            streak(px, LOW_SHAFT.0, LOW_SHAFT.2, t, false)
-        });
-        let up = arrow(x, y, UP_SHAFT, UP_BARB, DIM, |_| DIM);
-        up.max(low)
+        let ring_a = if pct == 100 {
+            if on_ring { 1.0 } else { 0.0 }
+        } else {
+            let start_cap = ((x - CX).powi(2) + (y - (CY - R)).powi(2)).sqrt() <= HALF_W;
+            if pct == 0 {
+                if start_cap {
+                    0.75
+                } else if on_ring {
+                    TRACK_ALPHA
+                } else {
+                    0.0
+                }
+            } else {
+                let end_cap = ((x - end_x).powi(2) + (y - end_y).powi(2)).sqrt() <= HALF_W;
+                let theta = dx.atan2(-dy);
+                let cw = if theta < 0.0 { theta + TAU } else { theta };
+                if start_cap || end_cap || (on_ring && cw <= sweep) {
+                    1.0
+                } else if on_ring {
+                    TRACK_ALPHA
+                } else {
+                    0.0
+                }
+            }
+        };
+
+        let arrow_d = match direction {
+            crate::state::TransferFlow::Receiving => dist_segment(x, y, 22.0, 14.5, 22.0, 28.5)
+                .min(dist_segment(x, y, 16.5, 23.0, 22.0, 28.5))
+                .min(dist_segment(x, y, 27.5, 23.0, 22.0, 28.5)),
+            crate::state::TransferFlow::Sending => dist_segment(x, y, 22.0, 29.5, 22.0, 15.5)
+                .min(dist_segment(x, y, 16.5, 21.0, 22.0, 15.5))
+                .min(dist_segment(x, y, 27.5, 21.0, 22.0, 15.5)),
+        };
+        let arrow_a = if arrow_d <= INNER_STROKE_R { 1.0 } else { 0.0 };
+
+        ring_a.max(arrow_a)
     })
 }
 
@@ -210,4 +231,51 @@ pub fn alert_icon() -> Image<'static> {
             ring_alpha(x, y)
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::TransferFlow;
+
+    fn alpha_sum(img: &Image<'_>) -> u64 {
+        img.rgba()
+            .chunks_exact(4)
+            .map(|px| px[3] as u64)
+            .sum()
+    }
+
+    fn assert_template_monochrome(img: &Image<'_>) {
+        assert_eq!(img.width(), SIZE);
+        assert_eq!(img.height(), SIZE);
+        for px in img.rgba().chunks_exact(4) {
+            assert_eq!(px[0], 0);
+            assert_eq!(px[1], 0);
+            assert_eq!(px[2], 0);
+        }
+    }
+
+    #[test]
+    fn progress_ring_is_monochrome_and_fills_monotonically() {
+        for flow in [TransferFlow::Sending, TransferFlow::Receiving] {
+            let mut prev = 0u64;
+            for pct in [0u8, 25, 50, 75, 100] {
+                let img = progress_ring_icon(pct, flow);
+                assert_template_monochrome(&img);
+                let total = alpha_sum(&img);
+                assert!(
+                    total > prev,
+                    "expected alpha sum to strictly increase for {flow:?} at {pct}% ({total} <= {prev})"
+                );
+                prev = total;
+            }
+        }
+    }
+
+    #[test]
+    fn progress_ring_distinguishes_sending_and_receiving_arrows() {
+        let send_img = progress_ring_icon(50, TransferFlow::Sending);
+        let recv_img = progress_ring_icon(50, TransferFlow::Receiving);
+        assert_ne!(send_img.rgba(), recv_img.rgba());
+    }
 }

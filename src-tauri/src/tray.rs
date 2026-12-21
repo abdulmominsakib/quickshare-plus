@@ -14,8 +14,7 @@ enum Kind {
     Idle,
     Paused,
     Pending,
-    Sending,
-    Receiving,
+    Progress(TransferFlow, u8),
     Breathing,
     Done,
     Failed,
@@ -27,8 +26,6 @@ struct Frames {
     done: Image<'static>,
     failed: Image<'static>,
     pending: Vec<Image<'static>>,
-    sending: Vec<Image<'static>>,
-    receiving: Vec<Image<'static>>,
     breathing: Vec<Image<'static>>,
 }
 
@@ -40,8 +37,6 @@ impl Frames {
             done: icons::check_icon(),
             failed: icons::alert_icon(),
             pending: (0..icons::PENDING_FRAMES).map(icons::pending_frame).collect(),
-            sending: (0..icons::TRANSFER_FRAMES).map(icons::sending_frame).collect(),
-            receiving: (0..icons::TRANSFER_FRAMES).map(icons::receiving_frame).collect(),
             breathing: (0..icons::BREATHING_FRAMES).map(icons::breathing_frame).collect(),
         }
     }
@@ -49,8 +44,6 @@ impl Frames {
     fn count(&self, kind: Kind) -> usize {
         match kind {
             Kind::Pending => self.pending.len(),
-            Kind::Sending => self.sending.len(),
-            Kind::Receiving => self.receiving.len(),
             Kind::Breathing => self.breathing.len(),
             _ => 1,
         }
@@ -63,8 +56,7 @@ impl Frames {
             Kind::Done => self.done.clone(),
             Kind::Failed => self.failed.clone(),
             Kind::Pending => self.pending[idx].clone(),
-            Kind::Sending => self.sending[idx].clone(),
-            Kind::Receiving => self.receiving[idx].clone(),
+            Kind::Progress(direction, percent) => icons::progress_ring_icon(percent, direction),
             Kind::Breathing => self.breathing[idx].clone(),
         }
     }
@@ -77,13 +69,10 @@ fn plan(state: &TrayActivityState) -> (Kind, String) {
         TrayActivityState::PendingIncoming { .. } => (Kind::Pending, " Incoming".into()),
         TrayActivityState::Transferring {
             percent, direction, ..
-        } => (
-            match direction {
-                TransferFlow::Sending => Kind::Sending,
-                TransferFlow::Receiving => Kind::Receiving,
-            },
-            format!(" {percent}%"),
-        ),
+        } => {
+            let pct = (*percent).min(100);
+            (Kind::Progress(*direction, pct), format!(" {pct}%"))
+        }
         TrayActivityState::Discovering { .. } | TrayActivityState::UsbBusy { .. } => {
             (Kind::Breathing, String::new())
         }
@@ -96,7 +85,6 @@ fn plan(state: &TrayActivityState) -> (Kind, String) {
 
 fn interval(kind: Kind) -> Option<Duration> {
     match kind {
-        Kind::Sending | Kind::Receiving => Some(Duration::from_millis(85)),
         Kind::Pending => Some(Duration::from_millis(90)),
         Kind::Breathing => Some(Duration::from_millis(100)),
         _ => None,
