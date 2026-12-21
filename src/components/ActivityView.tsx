@@ -10,16 +10,18 @@ import {
   Usb,
 } from "lucide-react";
 import { formatBytes, formatRelativeTime, formatSpeed } from "../lib/format";
+import { fileManagerName, type Platform } from "../lib/platform";
 import { api, writeClipboardText } from "../lib/tauri";
 import type { HistoryEntry } from "../types";
 
 interface ActivityViewProps {
+  platform: Platform;
   history: HistoryEntry[];
   onClearHistory: () => Promise<void>;
   onNotify: (msg: string, isError?: boolean, extra?: { durationMs?: number }) => void;
 }
 
-export function ActivityView({ history, onClearHistory, onNotify }: ActivityViewProps) {
+export function ActivityView({ platform, history, onClearHistory, onNotify }: ActivityViewProps) {
   const [filter, setFilter] = useState<"all" | "inbound" | "outbound" | "usb">("all");
   const [confirmClear, setConfirmClear] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -126,7 +128,7 @@ export function ActivityView({ history, onClearHistory, onNotify }: ActivityView
             No Transfers Recorded Yet
           </div>
           <p className="text-[12.5px] text-[var(--text-secondary)] mt-1">
-            Completed Quick Share and USB transfers appear here with speed metrics and quick Finder access.
+            Completed Quick Share and USB transfers appear here with speed metrics and quick {fileManagerName(platform)} access.
           </p>
         </div>
       ) : (
@@ -221,7 +223,7 @@ export function ActivityView({ history, onClearHistory, onNotify }: ActivityView
                       }
                       className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-[12px] font-medium text-[var(--text-primary)] flex items-center gap-1 cursor-pointer"
                     >
-                      <FolderOpen className="w-3.5 h-3.5" /> Finder
+                      <FolderOpen className="w-3.5 h-3.5" /> {fileManagerName(platform)}
                     </button>
                   )}
                 </div>

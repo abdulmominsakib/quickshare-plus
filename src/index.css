@@ -63,12 +63,39 @@
   --gray-tile: #636366;
 }
 
+:root[data-platform="windows"] {
+  --bg-window: #f3f3f3;
+  --bg-popover: rgba(246, 246, 248, 0.9);
+  --bg-sidebar: rgba(240, 240, 244, 0.92);
+  --hairline-inset: rgba(0, 0, 0, 0.16);
+}
+
+:root[data-platform="windows"][data-theme="dark"] {
+  --bg-window: #202020;
+  --bg-popover: rgba(32, 32, 35, 0.92);
+  --bg-sidebar: rgba(38, 38, 42, 0.94);
+  --hairline-inset: rgba(255, 255, 255, 0.14);
+}
+
+:root[data-platform="windows"] .cu-banner {
+  background: rgba(246, 246, 248, 0.94);
+  border-radius: 12px;
+}
+
+:root[data-platform="windows"][data-theme="dark"] .cu-banner {
+  background: rgba(32, 32, 35, 0.94);
+}
+
+:root[data-platform="windows"] .cu-popover {
+  border-radius: 10px;
+}
+
 html,
 body,
 #root {
   height: 100%;
   margin: 0;
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", system-ui, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
   font-size: 13px;
   color: var(--text-primary);
   background: transparent;

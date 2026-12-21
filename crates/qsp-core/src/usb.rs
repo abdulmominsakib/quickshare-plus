@@ -46,6 +46,34 @@ pub struct UsbTransferResult {
     pub average_bps: u64,
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+const ANDROID_VENDORS: &[&str] = &[
+    "18d1", // Google
+    "04e8", // Samsung
+    "2717", // Xiaomi
+    "2a70", // OnePlus
+    "22d9", // Oppo / Realme
+    "22b8", // Motorola
+    "12d1", // Huawei
+    "0fce", // Sony
+    "0b05", // Asus
+    "3537", // Nothing
+    "1004", // LG
+    "0bb4", // HTC
+    "2ae5", // Fairphone
+];
+
+fn new_hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let cmd = Command::new(program);
+    #[cfg(windows)]
+    let cmd = {
+        let mut cmd = cmd;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        cmd
+    };
+    cmd
+}
+
 pub fn find_adb_binary() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("ADB_PATH") {
         let pb = PathBuf::from(p);
@@ -53,25 +81,71 @@ pub fn find_adb_binary() -> Option<PathBuf> {
             return Some(pb);
         }
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        let sdk_adb = PathBuf::from(home).join("Library/Android/sdk/platform-tools/adb");
-        if sdk_adb.is_file() {
-            return Some(sdk_adb);
+    #[cfg(windows)]
+    {
+        for var in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+            if let Some(root) = std::env::var_os(var) {
+                let pb = PathBuf::from(root).join("platform-tools").join("adb.exe");
+                if pb.is_file() {
+                    return Some(pb);
+                }
+            }
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let pb = PathBuf::from(local)
+                .join("Android")
+                .join("Sdk")
+                .join("platform-tools")
+                .join("adb.exe");
+            if pb.is_file() {
+                return Some(pb);
+            }
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let prof = PathBuf::from(profile);
+            for rel in [
+                r"AppData\Local\Android\Sdk\platform-tools\adb.exe",
+                r"scoop\shims\adb.exe",
+            ] {
+                let pb = prof.join(rel);
+                if pb.is_file() {
+                    return Some(pb);
+                }
+            }
+        }
+        for candidate in [
+            r"C:\ProgramData\chocolatey\bin\adb.exe",
+            r"C:\platform-tools\adb.exe",
+        ] {
+            let pb = PathBuf::from(candidate);
+            if pb.is_file() {
+                return Some(pb);
+            }
         }
     }
-    for candidate in [
-        "/opt/homebrew/bin/adb",
-        "/usr/local/bin/adb",
-        "/usr/bin/adb",
-    ] {
-        let pb = PathBuf::from(candidate);
-        if pb.is_file() {
-            return Some(pb);
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let sdk_adb = PathBuf::from(home).join("Library/Android/sdk/platform-tools/adb");
+            if sdk_adb.is_file() {
+                return Some(sdk_adb);
+            }
+        }
+        for candidate in [
+            "/opt/homebrew/bin/adb",
+            "/usr/local/bin/adb",
+            "/usr/bin/adb",
+        ] {
+            let pb = PathBuf::from(candidate);
+            if pb.is_file() {
+                return Some(pb);
+            }
         }
     }
+    let bin_name = if cfg!(windows) { "adb.exe" } else { "adb" };
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
-            let pb = dir.join("adb");
+            let pb = dir.join(bin_name);
             if pb.is_file() {
                 return Some(pb);
             }
@@ -103,7 +177,7 @@ pub async fn scan_usb_devices() -> UsbScanResult {
 
     if let Some(adb_bin) = adb {
         if let Ok(out) = output_timeout(
-            Command::new(&adb_bin)
+            new_hidden_command(&adb_bin)
             .args(["devices", "-l"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),
@@ -190,6 +264,19 @@ pub async fn scan_usb_devices() -> UsbScanResult {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    {
+        let mtp_devices = probe_windows_android_usb().await;
+        for mtp in mtp_devices {
+            let dup = devices
+                .iter()
+                .any(|d| d.serial == mtp.serial || (d.transport == "adb" && d.model == mtp.model));
+            if !dup {
+                devices.push(mtp);
+            }
+        }
+    }
+
     UsbScanResult {
         adb_available: adb_path.is_some(),
         adb_path,
@@ -197,10 +284,72 @@ pub async fn scan_usb_devices() -> UsbScanResult {
     }
 }
 
+#[cfg(target_os = "windows")]
+async fn probe_windows_android_usb() -> Vec<UsbDeviceInfo> {
+    let vid_pattern = ANDROID_VENDORS
+        .iter()
+        .map(|v| v.to_ascii_uppercase())
+        .collect::<Vec<_>>()
+        .join("|");
+    let script = format!(
+        "Get-PnpDevice -PresentOnly -Class USB,WPD -ErrorAction SilentlyContinue | Where-Object {{ $_.InstanceId -match 'VID_({vid_pattern})' }} | Select-Object FriendlyName,InstanceId | ConvertTo-Json -Compress"
+    );
+    let Ok(out) = output_timeout(
+        new_hidden_command("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+        PROBE_TIMEOUT,
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() || out.stdout.is_empty() {
+        return Vec::new();
+    }
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        return Vec::new();
+    };
+    let items: Vec<&serde_json::Value> = match &json {
+        serde_json::Value::Array(arr) => arr.iter().collect(),
+        serde_json::Value::Object(_) => vec![&json],
+        _ => Vec::new(),
+    };
+    items
+        .into_iter()
+        .map(|item| {
+            let model = item
+                .get("FriendlyName")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Android USB Device")
+                .to_string();
+            let serial = item
+                .get("InstanceId")
+                .and_then(|v| v.as_str())
+                .and_then(|id| id.rsplit('\\').next())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("usb-mtp")
+                .to_string();
+            UsbDeviceInfo {
+                serial,
+                model,
+                state: "mtp_only".into(),
+                transport: "mtp_hardware".into(),
+                android_version: None,
+                battery_level: None,
+                total_bytes: None,
+                free_bytes: None,
+            }
+        })
+        .collect()
+}
+
 #[cfg(target_os = "macos")]
 async fn probe_macos_android_usb() -> Vec<UsbDeviceInfo> {
     let Ok(out) = output_timeout(
-        Command::new("system_profiler")
+        new_hidden_command("system_profiler")
         .args(["SPUSBDataType", "-json"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null()),
@@ -222,21 +371,6 @@ async fn probe_macos_android_usb() -> Vec<UsbDeviceInfo> {
 
 #[cfg(target_os = "macos")]
 fn collect_usb_items(val: &serde_json::Value, out: &mut Vec<UsbDeviceInfo>) {
-    const ANDROID_VENDORS: &[&str] = &[
-        "0x18d1", // Google
-        "0x04e8", // Samsung
-        "0x2717", // Xiaomi
-        "0x2a70", // OnePlus
-        "0x22d9", // Oppo / Realme
-        "0x22b8", // Motorola
-        "0x12d1", // Huawei
-        "0x0fce", // Sony
-        "0x0b05", // Asus
-        "0x3537", // Nothing
-        "0x1004", // LG
-        "0x0bb4", // HTC
-        "0x2ae5", // Fairphone
-    ];
     match val {
         serde_json::Value::Array(arr) => {
             for item in arr {
@@ -246,7 +380,10 @@ fn collect_usb_items(val: &serde_json::Value, out: &mut Vec<UsbDeviceInfo>) {
         serde_json::Value::Object(map) => {
             if let Some(vid) = map.get("vendor_id").and_then(|v| v.as_str()) {
                 let vid_lower = vid.to_ascii_lowercase();
-                if ANDROID_VENDORS.iter().any(|av| vid_lower.starts_with(av)) {
+                if ANDROID_VENDORS
+                    .iter()
+                    .any(|av| vid_lower.starts_with(&format!("0x{av}")))
+                {
                     let name = map
                         .get("_name")
                         .and_then(|v| v.as_str())
@@ -279,7 +416,7 @@ fn collect_usb_items(val: &serde_json::Value, out: &mut Vec<UsbDeviceInfo>) {
 
 async fn adb_shell_trim(adb: &Path, serial: &str, cmd: &str) -> Option<String> {
     let out = output_timeout(
-        Command::new(adb)
+        new_hidden_command(adb)
         .args(["-s", serial, "shell", cmd])
         .stdout(Stdio::piped())
         .stderr(Stdio::null()),
@@ -299,7 +436,19 @@ async fn adb_shell_trim(adb: &Path, serial: &str, cmd: &str) -> Option<String> {
 
 fn require_adb() -> Result<PathBuf> {
     find_adb_binary().ok_or_else(|| {
-        QspError::Usb("ADB binary not found. Install android-platform-tools or set ADB_PATH.".into())
+        #[cfg(target_os = "windows")]
+        {
+            QspError::Usb(
+                "ADB binary not found. Run `winget install Google.PlatformTools` or set ADB_PATH."
+                    .into(),
+            )
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            QspError::Usb(
+                "ADB binary not found. Install android-platform-tools or set ADB_PATH.".into(),
+            )
+        }
     })
 }
 
@@ -322,7 +471,7 @@ pub async fn usb_list_dir(serial: &str, path: &str) -> Result<Vec<UsbEntry>> {
     };
     let cmd = format!("ls -la {}", shell_escape(&list_path));
     let out = output_timeout(
-        Command::new(adb)
+        new_hidden_command(adb)
         .args(["-s", serial, "shell", &cmd])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped()),
@@ -416,13 +565,14 @@ pub async fn usb_pull_files(
     let mut count = 0usize;
 
     for rp in remote_paths {
-        let base = Path::new(&rp)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "item".into());
-        let dest = local_dir.join(&base);
+        let base = rp
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("item");
+        let dest = local_dir.join(base);
         let out = output_timeout(
-            Command::new(&adb)
+            new_hidden_command(&adb)
             .args(["-s", serial, "pull", &rp, &dest.display().to_string()])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),
@@ -469,7 +619,7 @@ pub async fn usb_push_files(
             total_bytes += m.len();
         }
         let out = output_timeout(
-            Command::new(&adb)
+            new_hidden_command(&adb)
             .args(["-s", serial, "push", &lp.display().to_string(), target_dir])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),
@@ -497,7 +647,7 @@ pub async fn usb_mkdir(serial: &str, path: &str) -> Result<()> {
     let adb = require_adb()?;
     let cmd = format!("mkdir -p {}", shell_escape(path));
     let out = output_timeout(
-        Command::new(adb)
+        new_hidden_command(adb)
         .args(["-s", serial, "shell", &cmd]),
         ADB_TIMEOUT,
     ).await?;
@@ -514,7 +664,7 @@ pub async fn usb_delete(serial: &str, paths: Vec<String>) -> Result<()> {
     for p in paths {
         let cmd = format!("rm -rf {}", shell_escape(&p));
         let out = output_timeout(
-            Command::new(&adb)
+            new_hidden_command(&adb)
             .args(["-s", serial, "shell", &cmd]),
             ADB_TIMEOUT,
         ).await?;

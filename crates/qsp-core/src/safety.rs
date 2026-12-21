@@ -141,6 +141,38 @@ pub fn sanitize_outbound_name(name: &str) -> String {
         .collect()
 }
 
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM0"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT0"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn sanitize_component(raw: &str) -> Option<String> {
     let cleaned: String = raw
         .chars()
@@ -150,11 +182,17 @@ fn sanitize_component(raw: &str) -> Option<String> {
             other => other,
         })
         .collect();
-    let trimmed = cleaned.trim();
+    // Windows silently strips trailing dots and spaces, which breaks collision checks.
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         None
     } else {
-        Some(truncate_component(trimmed, MAX_COMPONENT_BYTES))
+        let guarded = if is_windows_reserved_name(trimmed) {
+            format!("_{trimmed}")
+        } else {
+            trimmed.to_string()
+        };
+        Some(truncate_component(&guarded, MAX_COMPONENT_BYTES))
     }
 }
 
@@ -250,9 +288,26 @@ pub fn temporary_part_path(destination: &Path) -> PathBuf {
     parent.join(format!("{PARTIAL_PREFIX}{}.{PARTIAL_EXTENSION}", Uuid::new_v4()))
 }
 
+fn normalize_for_prefix(p: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = p.to_str() {
+            if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{stripped}"));
+            }
+            if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(stripped);
+            }
+        }
+    }
+    p.to_path_buf()
+}
+
 pub fn verify_inside_root(candidate_parent: &Path, download_root: &Path) -> Result<()> {
-    let root_canon = std::fs::canonicalize(download_root).unwrap_or_else(|_| download_root.to_path_buf());
-    let parent_canon = std::fs::canonicalize(candidate_parent)?;
+    let root_canon = normalize_for_prefix(
+        &std::fs::canonicalize(download_root).unwrap_or_else(|_| download_root.to_path_buf()),
+    );
+    let parent_canon = normalize_for_prefix(&std::fs::canonicalize(candidate_parent)?);
     if parent_canon == root_canon || parent_canon.starts_with(&root_canon) {
         Ok(())
     } else {
@@ -266,7 +321,9 @@ pub fn verify_inside_root(candidate_parent: &Path, download_root: &Path) -> Resu
 /// refusing to traverse any symlink, so a hostile sender cannot create directories
 /// outside the download folder through a pre-existing symlinked subdirectory.
 pub fn create_dirs_inside_root(parent: &Path, download_root: &Path) -> Result<()> {
-    let rel = parent.strip_prefix(download_root).map_err(|_| {
+    let parent_norm = normalize_for_prefix(parent);
+    let root_norm = normalize_for_prefix(download_root);
+    let rel = parent_norm.strip_prefix(&root_norm).map_err(|_| {
         QspError::Protocol("Destination path escaped download directory".into())
     })?;
     let mut cur = download_root.to_path_buf();
@@ -368,7 +425,36 @@ pub fn available_disk_bytes(dir: &Path) -> Option<u64> {
             None
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let check_dir = if dir.exists() {
+            dir.to_path_buf()
+        } else {
+            dir.parent().map(Path::to_path_buf)?
+        };
+        let wide: Vec<u16> = check_dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut free_bytes: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_bytes,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            Some(free_bytes)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = dir;
         None
@@ -379,5 +465,36 @@ pub fn has_enough_disk_space(dir: &Path, required_bytes: u64) -> bool {
     match available_disk_bytes(dir) {
         Some(avail) => avail >= required_bytes,
         None => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_guards_windows_reserved_names_and_trailing_chars() {
+        assert_eq!(sanitize_component("CON").as_deref(), Some("_CON"));
+        assert_eq!(sanitize_component("nul.txt").as_deref(), Some("_nul.txt"));
+        assert_eq!(sanitize_component("Com1.log").as_deref(), Some("_Com1.log"));
+        assert_eq!(sanitize_component("lpt9").as_deref(), Some("_lpt9"));
+        assert_eq!(
+            sanitize_component("report.txt... ").as_deref(),
+            Some("report.txt")
+        );
+        assert_eq!(sanitize_component("foo. ").as_deref(), Some("foo"));
+        assert_eq!(sanitize_component("...   "), None);
+        assert_eq!(sanitize_component("CONSOLE.txt").as_deref(), Some("CONSOLE.txt"));
+    }
+
+    #[test]
+    fn safe_destination_path_deduplicates_reserved_and_trailing_dot_collisions() {
+        let root = Path::new("/tmp/qsp-test-nonexistent-root");
+        let mut reserved = HashSet::new();
+        let first = safe_destination_path("CON.txt", root, &reserved);
+        assert_eq!(first, root.join("_CON.txt"));
+        reserved.insert(first);
+        let second = safe_destination_path("con.txt... ", root, &reserved);
+        assert_eq!(second, root.join("_con (1).txt"));
     }
 }

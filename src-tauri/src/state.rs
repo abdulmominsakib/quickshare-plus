@@ -235,6 +235,8 @@ pub struct AppStateSnapshot {
     pub endpoint_id: String,
     pub trusted_devices: Vec<TrustedDevice>,
     pub history: Vec<HistoryEntry>,
+    #[serde(default)]
+    pub platform: String,
 }
 
 pub struct AppState {
@@ -420,6 +422,7 @@ impl AppState {
             endpoint_id: self.manager.endpoint_id_str(),
             trusted_devices: self.trusted_devices.read_safe().clone(),
             history: self.history.read_safe().clone(),
+            platform: std::env::consts::OS.to_string(),
         }
     }
 }

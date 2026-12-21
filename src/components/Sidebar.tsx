@@ -5,12 +5,14 @@ import {
   SlidersHorizontal,
   Usb,
 } from "lucide-react";
+import { isMac, type Platform } from "../lib/platform";
 import type { VisibilityMode } from "../types";
 import { TwoArrowLogo } from "./Logo";
 
 export type NavTab = "receive" | "send" | "usb" | "activity" | "settings";
 
 interface SidebarProps {
+  platform: Platform;
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
   visibility: VisibilityMode;
@@ -21,6 +23,7 @@ interface SidebarProps {
 }
 
 export function Sidebar({
+  platform,
   activeTab,
   onSelectTab,
   visibility,
@@ -62,10 +65,14 @@ export function Sidebar({
     >
       {/* macOS Traffic Light Safe Drag Region */}
       <div>
-        <div
-          data-tauri-drag-region
-          className="h-11 w-full flex items-center justify-end px-4"
-        />
+        {isMac(platform) ? (
+          <div
+            data-tauri-drag-region
+            className="h-11 w-full flex items-center justify-end px-4"
+          />
+        ) : (
+          <div className="h-4 w-full" />
+        )}
 
         <div className="px-4 pb-5 flex items-center gap-2.5" data-tauri-drag-region>
           <div className="w-8 h-8 rounded-[9px] bg-[var(--bg-surface-elevated)] border border-[var(--border-hairline)] flex items-center justify-center shadow-xs">

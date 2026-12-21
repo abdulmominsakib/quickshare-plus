@@ -13,6 +13,7 @@ import {
   X,
 } from "lucide-react";
 import { detectTextKind, formatBytes, formatEta, formatSpeed, stripPort } from "../lib/format";
+import { clipboardShortcutLabel, osDisplayName, type Platform } from "../lib/platform";
 import { readClipboardText } from "../lib/tauri";
 import type {
   RemoteDeviceInfo,
@@ -23,6 +24,7 @@ import type {
 import { DeviceTypeIcon } from "./Logo";
 
 interface SendViewProps {
+  platform: Platform;
   devices: RemoteDeviceInfo[];
   favoriteIds: string[];
   onToggleFavorite: (deviceId: string) => void;
@@ -48,6 +50,7 @@ interface SendViewProps {
 }
 
 export function SendView({
+  platform,
   devices,
   favoriteIds,
   onToggleFavorite,
@@ -146,12 +149,12 @@ export function SendView({
           <button
             onClick={() => onQuickSendClipboard()}
             className="px-3 py-1.5 rounded-full bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] border border-[var(--border-hairline)] text-[12px] font-medium text-[var(--text-primary)] flex items-center gap-1.5 cursor-pointer"
-            title="Send current macOS clipboard (⌥⌘C)"
+            title={`Send current ${osDisplayName(platform)} clipboard (${clipboardShortcutLabel(platform)})`}
           >
             <ClipboardPaste className="w-3.5 h-3.5 text-[var(--accent)]" />
             Send Clipboard
             <kbd className="px-1 py-0.5 rounded bg-[var(--bg-subtle)] text-[10px] text-[var(--text-secondary)]">
-              ⌥⌘C
+              {clipboardShortcutLabel(platform)}
             </kbd>
           </button>
 

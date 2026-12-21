@@ -1,0 +1,60 @@
+{
+  "app": {
+    "macOSPrivateApi": false,
+    "windows": [
+      {
+        "label": "popover",
+        "title": "QuickShare+",
+        "url": "index.html?mode=popover",
+        "width": 392,
+        "height": 580,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false,
+        "shadow": true
+      },
+      {
+        "label": "main",
+        "title": "QuickShare+",
+        "url": "index.html?mode=window",
+        "width": 960,
+        "height": 660,
+        "minWidth": 820,
+        "minHeight": 560,
+        "resizable": true,
+        "decorations": true,
+        "transparent": false,
+        "visible": false
+      },
+      {
+        "label": "notification",
+        "title": "QuickShare+ Notification",
+        "url": "index.html?mode=notification",
+        "width": 388,
+        "height": 134,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false,
+        "shadow": true,
+        "focus": false
+      }
+    ]
+  },
+  "bundle": {
+    "targets": ["nsis", "msi"],
+    "shortDescription": "Native Quick Share & Android file transfer for Windows",
+    "windows": {
+      "allowDowngrades": true,
+      "nsis": {
+        "installMode": "currentUser",
+        "installerHooks": "./windows/hooks.nsh"
+      }
+    }
+  }
+}

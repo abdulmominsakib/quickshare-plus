@@ -13,10 +13,12 @@ import {
   Upload,
 } from "lucide-react";
 import { formatBytes, formatSpeed } from "../lib/format";
+import { adbInstallCommand, deviceNoun, type Platform } from "../lib/platform";
 import { api } from "../lib/tauri";
 import type { UsbDeviceInfo, UsbEntry } from "../types";
 
 interface UsbViewProps {
+  platform: Platform;
   onScanUpdate: (count: number) => void;
   onNotify: (msg: string, isError?: boolean) => void;
   onRefreshHistory: () => void;
@@ -30,7 +32,7 @@ const QUICK_JUMPS = [
   { label: "Documents", path: "/sdcard/Documents" },
 ];
 
-export function UsbView({ onScanUpdate, onNotify, onRefreshHistory }: UsbViewProps) {
+export function UsbView({ platform, onScanUpdate, onNotify, onRefreshHistory }: UsbViewProps) {
   const [devices, setDevices] = useState<UsbDeviceInfo[]>([]);
   const [adbAvailable, setAdbAvailable] = useState(true);
   const [selectedSerial, setSelectedSerial] = useState<string | null>(null);
@@ -211,7 +213,7 @@ export function UsbView({ onScanUpdate, onNotify, onRefreshHistory }: UsbViewPro
           </p>
           {!adbAvailable && (
             <div className="mt-3 px-3.5 py-2 rounded-xl bg-[var(--amber)]/10 text-[12px] text-[var(--text-primary)]">
-              Tip: Install <code className="font-mono">brew install android-platform-tools</code> for
+              Tip: Install <code className="font-mono">{adbInstallCommand(platform)}</code> for
               maximum wired transfer speeds.
             </div>
           )}
@@ -291,7 +293,7 @@ export function UsbView({ onScanUpdate, onNotify, onRefreshHistory }: UsbViewPro
             <div className="glass-card rounded-2xl flex-1 flex flex-col items-center justify-center p-8 text-center">
               <div className="text-[15px] font-semibold text-[var(--text-primary)]">
                 {activeDevice.state === "unauthorized"
-                  ? "Authorize This Mac on Your Phone"
+                  ? `Authorize This ${deviceNoun(platform)} on Your Phone`
                   : "USB Debugging Required for Direct File Browser"}
               </div>
               <p className="text-[12.5px] text-[var(--text-secondary)] max-w-md mt-1.5">

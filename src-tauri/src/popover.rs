@@ -27,7 +27,7 @@ pub fn remember_tray_rect(app: &AppHandle, rect: &tauri::Rect) -> TrayRect {
         .ok()
         .flatten()
         .map(|m| m.scale_factor())
-        .unwrap_or(2.0);
+        .unwrap_or(if cfg!(target_os = "macos") { 2.0 } else { 1.0 });
     let p = rect.position.to_physical::<f64>(scale);
     let s = rect.size.to_physical::<f64>(scale);
     let r = TrayRect {
@@ -71,7 +71,52 @@ fn monitor_for(app: &AppHandle, rect: Option<TrayRect>) -> Option<Monitor> {
     app.primary_monitor().ok().flatten()
 }
 
-/// Place the popover under the tray icon on the monitor that actually holds the icon,
+/// Compute clamped physical-pixel top-left origin for the popover relative to the monitor work area
+/// and tray icon rect. Handles top menu bars (macOS), bottom taskbars (Windows), and hidden/overflow
+/// tray icons (`tray_rect == None`).
+pub(crate) fn compute_popover_origin(
+    work: (f64, f64, f64, f64),
+    pop_size: (f64, f64),
+    scale: f64,
+    tray_rect: Option<TrayRect>,
+    prefer_bottom_fallback: bool,
+) -> (i32, i32) {
+    let (wx, wy, ww, wh) = work;
+    let (pop_w, pop_h) = pop_size;
+    let margin = 8.0 * scale;
+
+    let (mut x, mut y) = match tray_rect {
+        Some(r) => {
+            let cx = r.x + r.w / 2.0 - pop_w / 2.0;
+            let ry = if r.y + r.h / 2.0 > wy + wh / 2.0 {
+                // Bottom taskbar: open popover above the tray icon.
+                r.y - pop_h - 8.0 * scale
+            } else {
+                // Top menu bar / taskbar: open popover below the tray icon.
+                r.y + r.h + 6.0 * scale
+            };
+            (cx, ry)
+        }
+        None if prefer_bottom_fallback => (
+            wx + ww - pop_w - 12.0 * scale,
+            wy + wh - pop_h - 12.0 * scale,
+        ),
+        None => (wx + ww - pop_w - 16.0 * scale, wy + 4.0 * scale),
+    };
+    let max_x = (wx + ww - pop_w - margin).max(wx + margin);
+    x = x.clamp(wx + margin, max_x);
+    let max_y = (wy + wh - pop_h - margin).max(wy);
+    let min_y = if prefer_bottom_fallback {
+        wy + margin
+    } else {
+        wy
+    };
+    y = y.min(max_y).max(min_y);
+
+    (x.round() as i32, y.round() as i32)
+}
+
+/// Place the popover anchored to the tray icon on the monitor that actually holds the icon,
 /// using that monitor's scale factor and clamping inside its work area (both axes).
 pub fn position_popover(app: &AppHandle, pop: &tauri::WebviewWindow) {
     let rect = current_tray_rect(app);
@@ -80,8 +125,12 @@ pub fn position_popover(app: &AppHandle, pop: &tauri::WebviewWindow) {
     };
     let scale = mon.scale_factor();
     let work = mon.work_area();
-    let (wx, wy) = (work.position.x as f64, work.position.y as f64);
-    let (ww, wh) = (work.size.width as f64, work.size.height as f64);
+    let work_tuple = (
+        work.position.x as f64,
+        work.position.y as f64,
+        work.size.width as f64,
+        work.size.height as f64,
+    );
 
     let pop_w = POPOVER_LOGICAL_WIDTH * scale;
     let logical_h = match (pop.outer_size(), pop.scale_factor()) {
@@ -89,21 +138,16 @@ pub fn position_popover(app: &AppHandle, pop: &tauri::WebviewWindow) {
         _ => POPOVER_FALLBACK_LOGICAL_HEIGHT,
     };
     let pop_h = logical_h * scale;
-    let margin = 8.0 * scale;
 
-    let (mut x, mut y) = match rect {
-        Some(r) => (r.x + r.w / 2.0 - pop_w / 2.0, r.y + r.h + 6.0 * scale),
-        None => (wx + ww - pop_w - 16.0 * scale, wy + 4.0 * scale),
-    };
-    let max_x = (wx + ww - pop_w - margin).max(wx + margin);
-    x = x.clamp(wx + margin, max_x);
-    let max_y = (wy + wh - pop_h - margin).max(wy);
-    y = y.min(max_y).max(wy);
+    let (x, y) = compute_popover_origin(
+        work_tuple,
+        (pop_w, pop_h),
+        scale,
+        rect,
+        cfg!(target_os = "windows"),
+    );
 
-    let _ = pop.set_position(Position::Physical(PhysicalPosition::new(
-        x.round() as i32,
-        y.round() as i32,
-    )));
+    let _ = pop.set_position(Position::Physical(PhysicalPosition::new(x, y)));
 }
 
 /// Popover fade-in length. Short, like a native menu-bar popover.
@@ -186,9 +230,14 @@ pub fn show_popover_passive(app: &AppHandle) {
             return;
         }
         prepare_reveal(app, &pop);
-        let _ = pop.set_focusable(false);
-        let _ = pop.show();
-        let _ = pop.set_focusable(true);
+        #[cfg(target_os = "windows")]
+        crate::win_platform::show_window_no_activate(&pop);
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = pop.set_focusable(false);
+            let _ = pop.show();
+            let _ = pop.set_focusable(true);
+        }
         finish_reveal(&pop);
     });
 }
@@ -214,4 +263,49 @@ pub fn toggle_popover(app: &AppHandle) {
         return;
     }
     show_popover(app);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_popover_origin_handles_top_bar_bottom_taskbar_and_overflow() {
+        // macOS top menu bar (2x retina, 1440x900 logical -> 2880x1800 physical, work starts at y=50)
+        let (x, y) = compute_popover_origin(
+            (0.0, 50.0, 2880.0, 1750.0),
+            (784.0, 1160.0),
+            2.0,
+            Some(TrayRect {
+                x: 2400.0,
+                y: 0.0,
+                w: 44.0,
+                h: 44.0,
+            }),
+            false,
+        );
+        assert_eq!(x, 2030);
+        assert_eq!(y, 56);
+
+        // Windows bottom taskbar (1x, 1920x1080 screen, taskbar height 48 -> work area 1920x1032)
+        let (wx, wy) = compute_popover_origin(
+            (0.0, 0.0, 1920.0, 1032.0),
+            (392.0, 580.0),
+            1.0,
+            Some(TrayRect {
+                x: 1700.0,
+                y: 1036.0,
+                w: 24.0,
+                h: 40.0,
+            }),
+            true,
+        );
+        assert_eq!(wx, 1516);
+        assert_eq!(wy, 444);
+
+        // Windows overflow tray (no tray rect) anchors bottom-right of work area
+        let (fx, fy) = compute_popover_origin((0.0, 0.0, 1920.0, 1032.0), (392.0, 580.0), 1.0, None, true);
+        assert_eq!(fx, 1516);
+        assert_eq!(fy, 440);
+    }
 }

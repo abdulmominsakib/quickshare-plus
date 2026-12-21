@@ -308,5 +308,58 @@ fn is_advertisable_addr(iface: &str, ip: &IpAddr) -> bool {
         return false;
     }
     const SKIP_PREFIXES: [&str; 6] = ["utun", "awdl", "llw", "bridge", "docker", "veth"];
-    !SKIP_PREFIXES.iter().any(|p| iface.starts_with(p))
+    if SKIP_PREFIXES.iter().any(|p| iface.starts_with(p)) {
+        return false;
+    }
+    let lower = iface.to_ascii_lowercase();
+    const SKIP_SUBSTRINGS: [&str; 19] = [
+        "vethernet",
+        "wsl",
+        "hyper-v",
+        "vmware",
+        "virtualbox",
+        "vboxnet",
+        "loopback",
+        "npcap",
+        "tailscale",
+        "zerotier",
+        "wireguard",
+        "wintun",
+        "tap-windows",
+        "bluetooth",
+        "teredo",
+        "isatap",
+        "6to4",
+        "podman",
+        "radmin",
+    ];
+    !SKIP_SUBSTRINGS.iter().any(|s| lower.contains(s))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn advertisable_addr_filters_virtual_adapters() {
+        let lan = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20));
+        assert!(is_advertisable_addr("en0", &lan));
+        assert!(is_advertisable_addr("Wi-Fi", &lan));
+        assert!(is_advertisable_addr("Ethernet", &lan));
+
+        assert!(!is_advertisable_addr("utun3", &lan));
+        assert!(!is_advertisable_addr("awdl0", &lan));
+        assert!(!is_advertisable_addr("vEthernet (WSL)", &lan));
+        assert!(!is_advertisable_addr("VMware Network Adapter VMnet8", &lan));
+        assert!(!is_advertisable_addr("Tailscale", &lan));
+        assert!(!is_advertisable_addr("Loopback Pseudo-Interface 1", &lan));
+        assert!(!is_advertisable_addr("VirtualBox Host-Only Network", &lan));
+        assert!(!is_advertisable_addr("ZeroTier One [abc]", &lan));
+        assert!(!is_advertisable_addr("Bluetooth Network Connection", &lan));
+        assert!(!is_advertisable_addr(
+            "en0",
+            &IpAddr::V4(Ipv4Addr::new(169, 254, 1, 2))
+        ));
+    }
 }

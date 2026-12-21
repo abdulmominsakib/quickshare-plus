@@ -821,7 +821,59 @@ pub async fn copy_files_to_clipboard(app: AppHandle, paths: Vec<PathBuf>) -> Res
             .map_err(|_| "Clipboard operation was interrupted.".to_string())??;
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        const MAX_DIRECT_IMAGE_BYTES: u64 = 30 * 1024 * 1024;
+        let paths_for_win = existing.clone();
+        let copy_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let (png_bytes, dib_bytes) = if paths_for_win.len() == 1
+                && crate::banner::is_image_path(&paths_for_win[0])
+            {
+                let img_path = &paths_for_win[0];
+                let ok_size = std::fs::metadata(img_path)
+                    .map(|m| m.len() > 0 && m.len() <= MAX_DIRECT_IMAGE_BYTES)
+                    .unwrap_or(false);
+                if ok_size {
+                    if let Ok(img) = image::open(img_path) {
+                        let mut png = Vec::new();
+                        let mut dib_file = Vec::new();
+                        let png_ok = img
+                            .write_to(
+                                &mut std::io::Cursor::new(&mut png),
+                                image::ImageFormat::Png,
+                            )
+                            .is_ok();
+                        let bmp_ok = img
+                            .write_to(
+                                &mut std::io::Cursor::new(&mut dib_file),
+                                image::ImageFormat::Bmp,
+                            )
+                            .is_ok();
+                        // Strip 14-byte BITMAPFILEHEADER to get raw CF_DIB payload.
+                        let dib = (bmp_ok && dib_file.len() > 14).then(|| dib_file[14..].to_vec());
+                        (png_ok.then_some(png), dib)
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            };
+
+            crate::win_platform::copy_files_to_clipboard(
+                &paths_for_win,
+                png_bytes.as_deref(),
+                dib_bytes.as_deref(),
+            )
+        })
+        .await
+        .map_err(|_| "Clipboard operation was interrupted.".to_string())?;
+        copy_res?;
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let joined = existing
             .iter()

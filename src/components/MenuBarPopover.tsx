@@ -34,6 +34,12 @@ import {
   stripPort,
 } from "../lib/format";
 import { api, listenPopoverShown, readClipboardText, writeClipboardText } from "../lib/tauri";
+import {
+  clipboardShortcutLabel,
+  fileManagerName,
+  isMac,
+  type Platform,
+} from "../lib/platform";
 import type {
   AppearanceMode,
   AppSettings,
@@ -65,6 +71,7 @@ import { DeviceTypeIcon, TwoArrowLogo } from "./Logo";
 export type PopoverTab = "receive" | "send" | "usb" | "activity";
 
 interface MenuBarPopoverProps {
+  platform: Platform;
   settings: AppSettings;
   listenPort: number;
   devices: RemoteDeviceInfo[];
@@ -108,6 +115,7 @@ interface MenuBarPopoverProps {
 }
 
 export function MenuBarPopover({
+  platform,
   settings,
   listenPort,
   devices,
@@ -553,7 +561,7 @@ export function MenuBarPopover({
                     >
                       <span className="shrink-0">Save Folder</span>
                       <span className="ml-auto text-[12px] text-[var(--text-secondary)] truncate flex items-center gap-1">
-                        {settings.downloadDir.split("/").slice(-2).join("/")}
+                        {settings.downloadDir.split(/[\\/]/).filter(Boolean).slice(-2).join("/")}
                         <ChevronRight className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0" strokeWidth={1.75} />
                       </span>
                     </button>
@@ -565,12 +573,14 @@ export function MenuBarPopover({
                       checked={launchAtLogin ?? false}
                       onChange={toggleLaunchAtLogin}
                     />
-                    <SettingToggle
-                      label="Always Show in Dock"
-                      subtitle="When full window is closed"
-                      checked={settings.showInDock}
-                      onChange={(v) => onSaveSettings({ ...settings, showInDock: v })}
-                    />
+                    {isMac(platform) && (
+                      <SettingToggle
+                        label="Always Show in Dock"
+                        subtitle="When full window is closed"
+                        checked={settings.showInDock}
+                        onChange={(v) => onSaveSettings({ ...settings, showInDock: v })}
+                      />
+                    )}
                     <SettingToggle
                       label="Auto-accept Trusted"
                       checked={settings.autoAcceptTrusted}
@@ -621,7 +631,7 @@ export function MenuBarPopover({
                         onChange={(v) => onSaveSettings({ ...settings, skipSensitiveClipboard: v })}
                       />
                       <SettingToggle
-                        label="Send Clipboard (⌥⌘C)"
+                        label={`Send Clipboard (${clipboardShortcutLabel(platform)})`}
                         checked={settings.clipboardShortcutEnabled}
                         onChange={(v) => onSaveSettings({ ...settings, clipboardShortcutEnabled: v })}
                       />
@@ -834,7 +844,7 @@ export function MenuBarPopover({
                   </span>
                   <span className="flex-1 font-medium">Send Clipboard</span>
                   <kbd className="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[11px] font-medium text-[var(--text-secondary)] font-sans">
-                    ⌥⌘C
+                    {clipboardShortcutLabel(platform)}
                   </kbd>
                   <ChevronRight className="w-3.5 h-3.5 text-[var(--text-tertiary)]" strokeWidth={1.75} />
                 </button>
@@ -923,7 +933,7 @@ export function MenuBarPopover({
                       <span>{detectedKind === "url" ? "Link detected" : "Plain text"}</span>
                       <div className="flex items-center gap-2">
                         <kbd className="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[10px] font-medium text-[var(--text-tertiary)] font-sans">
-                          ⌥⌘C
+                          {clipboardShortcutLabel(platform)}
                         </kbd>
                         <button
                           onClick={async () => {
@@ -1199,7 +1209,7 @@ export function MenuBarPopover({
                               api.revealInFinder(h.savedPaths[0]).catch((e) => onNotify(String(e), true))
                             }
                             className="cu-icon-btn"
-                            title="Reveal in Finder"
+                            title={`Reveal in ${fileManagerName(platform)}`}
                           >
                             <FolderOpen className="w-3.5 h-3.5" strokeWidth={1.75} />
                           </button>

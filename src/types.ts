@@ -151,6 +151,7 @@ export interface AppStateSnapshot {
   endpointId: string;
   trustedDevices: TrustedDevice[];
   history: HistoryEntry[];
+  platform?: string;
 }
 
 export interface StagedSelectionInfo {

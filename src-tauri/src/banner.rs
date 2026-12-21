@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 
 use qsp_core::{CompletedTransfer, DeviceType, TextKind};
@@ -17,7 +18,7 @@ const BANNER_LOGICAL_HEIGHT: f64 = 134.0;
 const FADE_IN_SECS: f64 = 0.18;
 #[cfg(target_os = "macos")]
 const FADE_OUT_SECS: f64 = 0.16;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 const MAX_THUMB_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -233,7 +234,52 @@ fn generate_thumbnail_data_url(path: &Path) -> Option<String> {
     encoded
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+fn generate_thumbnail_data_url(path: &Path) -> Option<String> {
+    use base64::Engine as _;
+    use image::codecs::jpeg::JpegEncoder;
+    use std::io::Cursor;
+
+    if !path.is_file() {
+        return None;
+    }
+
+    let kind = classify_ext(path);
+    if !matches!(kind, "photo" | "video" | "pdf") {
+        return None;
+    }
+
+    if let Some(jpeg) = crate::win_platform::shell_thumbnail_jpeg(path, 160, MAX_THUMB_BYTES) {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+        return Some(format!("data:image/jpeg;base64,{b64}"));
+    }
+
+    if kind == "photo" {
+        if let Ok(img) = image::open(path) {
+            let thumb = img.thumbnail(160, 160).to_rgb8();
+            let mut jpeg = Vec::new();
+            let mut encoder = JpegEncoder::new_with_quality(Cursor::new(&mut jpeg), 82);
+            if encoder
+                .encode(
+                    thumb.as_raw(),
+                    thumb.width(),
+                    thumb.height(),
+                    image::ColorType::Rgb8.into(),
+                )
+                .is_ok()
+                && !jpeg.is_empty()
+                && jpeg.len() <= MAX_THUMB_BYTES
+            {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+                return Some(format!("data:image/jpeg;base64,{b64}"));
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn generate_thumbnail_data_url(_path: &Path) -> Option<String> {
     None
 }
@@ -294,14 +340,19 @@ fn position_banner(app: &AppHandle, win: &tauri::WebviewWindow) {
     let win_w = BANNER_LOGICAL_WIDTH * scale;
     let win_h = BANNER_LOGICAL_HEIGHT * scale;
     let right_margin = 14.0 * scale;
-    let top_margin = 12.0 * scale;
 
     let min_x = wx + 8.0 * scale;
     let max_x = (wx + ww - win_w - right_margin).max(min_x);
     let x = max_x;
 
-    let max_y = (wy + wh - win_h - 8.0 * scale).max(wy);
-    let y = (wy + top_margin).clamp(wy, max_y);
+    let y = if cfg!(target_os = "windows") {
+        // Bottom-right above the taskbar to match native Windows toast notifications.
+        (wy + wh - win_h - 12.0 * scale).max(wy)
+    } else {
+        let top_margin = 12.0 * scale;
+        let max_y = (wy + wh - win_h - 8.0 * scale).max(wy);
+        (wy + top_margin).clamp(wy, max_y)
+    };
 
     let _ = win.set_position(Position::Physical(PhysicalPosition::new(
         x.round() as i32,
@@ -331,9 +382,14 @@ pub fn show_banner(app: &AppHandle, banner: CompletionBanner) {
             if let Some(ns_win) = ns_window(&win) {
                 ns_win.setAlphaValue(0.0);
             }
-            let _ = win.set_focusable(false);
-            let _ = win.show();
-            let _ = win.set_focusable(true);
+            #[cfg(target_os = "windows")]
+            crate::win_platform::show_window_no_activate(&win);
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = win.set_focusable(false);
+                let _ = win.show();
+                let _ = win.set_focusable(true);
+            }
             #[cfg(target_os = "macos")]
             if let Some(ns_win) = ns_window(&win) {
                 use objc2_app_kit::{NSAnimatablePropertyContainer, NSAnimationContext};

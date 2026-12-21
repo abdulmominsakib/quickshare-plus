@@ -11,6 +11,12 @@ import {
   Trash2,
   XCircle,
 } from "lucide-react";
+import {
+  clipboardShortcutLabel,
+  isMac,
+  osDisplayName,
+  type Platform,
+} from "../lib/platform";
 import { api, writeClipboardText } from "../lib/tauri";
 import { CupertinoSegmented, CupertinoSwitch, SoundPreview } from "./CupertinoControls";
 import type {
@@ -22,6 +28,7 @@ import type {
 } from "../types";
 
 interface DoctorSettingsViewProps {
+  platform: Platform;
   settings: AppSettings;
   trustedDevices: TrustedDevice[];
   onSaveSettings: (next: AppSettings) => Promise<void>;
@@ -30,6 +37,7 @@ interface DoctorSettingsViewProps {
 }
 
 export function DoctorSettingsView({
+  platform,
   settings,
   trustedDevices,
   onSaveSettings,
@@ -184,7 +192,7 @@ export function DoctorSettingsView({
                 Appearance
               </div>
               <div className="text-[12px] text-[var(--text-secondary)]">
-                Match macOS system appearance or force Light / Dark
+                Match {osDisplayName(platform)} system appearance or force Light / Dark
               </div>
             </div>
             <CupertinoSegmented<AppearanceMode>
@@ -214,17 +222,19 @@ export function DoctorSettingsView({
                 onChange={(v) => onSaveSettings({ ...settings, autoAcceptQr: v })}
               />
             </div>
+            {isMac(platform) && (
+              <div className="border-t border-[var(--border-hairline)] pt-3.5">
+                <ToggleRow
+                  title="Always Show in Dock"
+                  subtitle="Keep QuickShare+ in the macOS Dock even when the full window is closed"
+                  checked={settings.showInDock}
+                  onChange={(v) => onSaveSettings({ ...settings, showInDock: v })}
+                />
+              </div>
+            )}
             <div className="border-t border-[var(--border-hairline)] pt-3.5">
               <ToggleRow
-                title="Always Show in Dock"
-                subtitle="Keep QuickShare+ in the macOS Dock even when the full window is closed"
-                checked={settings.showInDock}
-                onChange={(v) => onSaveSettings({ ...settings, showInDock: v })}
-              />
-            </div>
-            <div className="border-t border-[var(--border-hairline)] pt-3.5">
-              <ToggleRow
-                title="macOS Notifications"
+                title={`${osDisplayName(platform)} Notifications`}
                 subtitle="Show native notifications on incoming requests and completed transfers"
                 checked={settings.notificationsEnabled}
                 onChange={(v) => onSaveSettings({ ...settings, notificationsEnabled: v })}
@@ -252,7 +262,7 @@ export function DoctorSettingsView({
                   Auto-copy Received Text
                 </div>
                 <div className="text-[12px] text-[var(--text-secondary)]">
-                  Automatically copy incoming Quick Share text &amp; links to macOS clipboard
+                  Automatically copy incoming Quick Share text &amp; links to {osDisplayName(platform)} clipboard
                 </div>
               </div>
               <CupertinoSegmented<AutoCopyMode>
@@ -278,8 +288,8 @@ export function DoctorSettingsView({
             </div>
             <div className="border-t border-[var(--border-hairline)] pt-3.5">
               <ToggleRow
-                title="Global Send Clipboard Shortcut (⌥⌘C)"
-                subtitle="Press ⌥⌘C anywhere on macOS to send your current clipboard to your active Android device"
+                title={`Global Send Clipboard Shortcut (${clipboardShortcutLabel(platform)})`}
+                subtitle={`Press ${clipboardShortcutLabel(platform)} anywhere on ${osDisplayName(platform)} to send your current clipboard to your active Android device`}
                 checked={settings.clipboardShortcutEnabled}
                 onChange={(v) => onSaveSettings({ ...settings, clipboardShortcutEnabled: v })}
               />

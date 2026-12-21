@@ -1,4 +1,4 @@
-//! Short UI sounds, played by the backend through macOS `afplay` (non-blocking, debounced).
+//! Short UI sounds, played natively by the backend (non-blocking, debounced).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -67,7 +67,11 @@ fn play_now(app: &AppHandle, name: &'static str) {
             Err(e) => tracing::warn!("failed to spawn afplay: {e}"),
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        crate::win_platform::play_wav_async(&path);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let _ = path;
 }
 

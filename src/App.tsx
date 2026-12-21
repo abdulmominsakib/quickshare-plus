@@ -12,6 +12,13 @@ import { type NavTab, Sidebar } from "./components/Sidebar";
 import { UsbView } from "./components/UsbView";
 import { formatBytes, formatSpeed } from "./lib/format";
 import {
+  applyPlatformDataset,
+  detectPlatform,
+  deviceNoun,
+  normalizePlatform,
+  type Platform,
+} from "./lib/platform";
+import {
   api,
   isTauri,
   listenBackendToast,
@@ -72,9 +79,10 @@ export function App() {
       : "popover"
     : previewShell;
 
+  const [platform, setPlatform] = useState<Platform>(() => detectPlatform());
   const [activeTab, setActiveTab] = useState<NavTab>("receive");
   const [settings, setSettings] = useState<AppSettings>({
-    deviceName: "Mac",
+    deviceName: deviceNoun(detectPlatform()),
     downloadDir: "",
     visibility: "everyone",
     autoAcceptTrusted: true,
@@ -218,9 +226,14 @@ export function App() {
     return () => mq.removeEventListener("change", apply);
   }, [settings.appearance]);
 
+  useEffect(() => {
+    applyPlatformDataset(platform);
+  }, [platform]);
+
   const loadInitial = useCallback(async () => {
     try {
       const snap = await api.getAppState();
+      if (snap.platform) setPlatform(normalizePlatform(snap.platform));
       settingsRef.current = snap.settings;
       setSettings(snap.settings);
       setListenPort(snap.listenPort);
@@ -767,6 +780,7 @@ export function App() {
 
   const popoverNode = (
     <MenuBarPopover
+      platform={platform}
       settings={settings}
       listenPort={listenPort}
       devices={devices}
@@ -807,6 +821,7 @@ export function App() {
   const windowNode = (
     <div className="cu-window h-full w-full flex overflow-hidden text-[var(--text-primary)]">
       <Sidebar
+        platform={platform}
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         visibility={settings.visibility}
@@ -819,6 +834,7 @@ export function App() {
       <main key={activeTab} className="cu-tab-view flex-1 min-w-0 h-full overflow-hidden">
         {activeTab === "receive" && (
           <ReceiveView
+            platform={platform}
             deviceName={settings.deviceName}
             listenPort={listenPort}
             downloadDir={settings.downloadDir}
@@ -839,6 +855,7 @@ export function App() {
 
         {activeTab === "send" && (
           <SendView
+            platform={platform}
             devices={devices}
             favoriteIds={settings.favoriteDeviceIds}
             onToggleFavorite={handleToggleFavorite}
@@ -860,6 +877,7 @@ export function App() {
 
         {activeTab === "usb" && (
           <UsbView
+            platform={platform}
             onScanUpdate={setUsbCount}
             onNotify={notify}
             onRefreshHistory={() => api.getHistory().then(setHistory).catch(() => {})}
@@ -868,6 +886,7 @@ export function App() {
 
         {activeTab === "activity" && (
           <ActivityView
+            platform={platform}
             history={history}
             onClearHistory={handleClearHistory}
             onNotify={notify}
@@ -876,6 +895,7 @@ export function App() {
 
         {activeTab === "settings" && (
           <DoctorSettingsView
+            platform={platform}
             settings={settings}
             trustedDevices={trustedDevices}
             onSaveSettings={handleSaveSettings}
@@ -899,7 +919,7 @@ export function App() {
             onPairUrl={async (url) => {
               const res = await api.pairReceiveQr(url);
               setPairedQr(res);
-              notify("QR paired! Choose this Mac on the sender.");
+              notify(`QR paired! Choose this ${deviceNoun(platform)} on the sender.`);
             }}
             onClose={() => setReceiveQrModal(false)}
           />
@@ -1002,7 +1022,7 @@ export function App() {
           onPairUrl={async (url) => {
             const res = await api.pairReceiveQr(url);
             setPairedQr(res);
-            notify("QR paired! Choose this Mac on the sender.");
+            notify(`QR paired! Choose this ${deviceNoun(platform)} on the sender.`);
           }}
           onClose={() => setReceiveQrModal(false)}
         />

@@ -11,6 +11,13 @@ import {
   X,
 } from "lucide-react";
 import {
+  applyPlatformDataset,
+  detectPlatform,
+  normalizePlatform,
+  revealInFileManagerLabel,
+  type Platform,
+} from "../lib/platform";
+import {
   api,
   isTauri,
   listenBannerShow,
@@ -25,6 +32,7 @@ const HOVER_LEAVE_DISMISS_MS = 4000;
 const COPIED_DISMISS_DELAY_MS = 900;
 
 export function CompletionBannerView() {
+  const [platform, setPlatform] = useState<Platform>(() => detectPlatform());
   const [banner, setBanner] = useState<CompletionBanner | null>(null);
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -60,13 +68,20 @@ export function CompletionBannerView() {
     []
   );
 
+  useEffect(() => {
+    applyPlatformDataset(platform);
+  }, [platform]);
+
   // Keep light/dark theme in sync with app settings & OS preference
   useEffect(() => {
     let disposed = false;
     api
       .getAppState()
       .then((snap) => {
-        if (!disposed) setAppearance(snap.settings.appearance);
+        if (!disposed) {
+          setAppearance(snap.settings.appearance);
+          if (snap.platform) setPlatform(normalizePlatform(snap.platform));
+        }
       })
       .catch(() => {});
 
@@ -298,7 +313,7 @@ export function CompletionBannerView() {
             disabled={busy}
             className="cu-banner-btn flex-[1.45]"
           >
-            Show in Finder
+            {revealInFileManagerLabel(platform)}
           </button>
           <button
             onClick={handleOpenFiles}

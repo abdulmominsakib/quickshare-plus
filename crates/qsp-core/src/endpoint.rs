@@ -39,7 +39,14 @@ impl EndpointInfo {
         OsRng.fill_bytes(&mut rand16);
         out.extend_from_slice(&rand16);
 
-        let name_str = self.name.as_deref().unwrap_or("Mac");
+        let default_name = if cfg!(target_os = "macos") {
+            "Mac"
+        } else if cfg!(target_os = "windows") {
+            "PC"
+        } else {
+            "Computer"
+        };
+        let name_str = self.name.as_deref().unwrap_or(default_name);
         let mut name_bytes = name_str.as_bytes();
         if name_bytes.len() > 255 {
             // Trim safely at UTF-8 boundary

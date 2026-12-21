@@ -2,9 +2,31 @@ use tauri::image::Image;
 
 const SIZE: u32 = 44;
 
-/// Render a 4x supersampled 44x44 monochrome template image (`#000000` + alpha)
-/// so macOS automatically tints it for Light & Dark menu bars.
+/// Base RGB color for monochrome tray icons.
+/// On macOS template images must be `#000000` so AppKit auto-tints for light/dark menu bars.
+/// On Windows we pick dark or light ink based on the taskbar theme.
+fn icon_fg_rgb() -> [u8; 3] {
+    #[cfg(target_os = "macos")]
+    {
+        [0, 0, 0]
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if crate::win_platform::is_light_taskbar() {
+            [24, 24, 28]
+        } else {
+            [255, 255, 255]
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        [255, 255, 255]
+    }
+}
+
+/// Render a 4x supersampled 44x44 monochrome image using the platform foreground color.
 fn render_aa(pixel_fn: impl Fn(f32, f32) -> f32) -> Image<'static> {
+    let [fr, fg, fb] = icon_fg_rgb();
     let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
     for y in 0..SIZE {
         for x in 0..SIZE {
@@ -18,9 +40,9 @@ fn render_aa(pixel_fn: impl Fn(f32, f32) -> f32) -> Image<'static> {
             }
             let alpha = ((acc / 16.0).clamp(0.0, 1.0) * 255.0).round() as u8;
             let idx = ((y * SIZE + x) * 4) as usize;
-            rgba[idx] = 0;
-            rgba[idx + 1] = 0;
-            rgba[idx + 2] = 0;
+            rgba[idx] = fr;
+            rgba[idx + 1] = fg;
+            rgba[idx + 2] = fb;
             rgba[idx + 3] = alpha;
         }
     }
@@ -99,20 +121,32 @@ pub const PENDING_FRAMES: usize = 8;
 pub const BREATHING_FRAMES: usize = 12;
 
 /// Fixed Retina pill dimensions (`74pt × 22pt` at 2×) so the menu bar never jitters horizontally.
+#[cfg(any(target_os = "macos", test))]
 pub const PILL_W: u32 = 148;
+#[cfg(any(target_os = "macos", test))]
 pub const PILL_H: u32 = 44;
 
+#[cfg(any(target_os = "macos", test))]
 const PILL_X0: f32 = 2.0;
+#[cfg(any(target_os = "macos", test))]
 const PILL_X1: f32 = 146.0;
+#[cfg(any(target_os = "macos", test))]
 const PILL_Y0: f32 = 3.0;
+#[cfg(any(target_os = "macos", test))]
 const PILL_Y1: f32 = 41.0;
+#[cfg(any(target_os = "macos", test))]
 const PILL_R: f32 = 19.0;
 
+#[cfg(any(target_os = "macos", test))]
 const RING_CX: f32 = 22.0;
+#[cfg(any(target_os = "macos", test))]
 const RING_CY: f32 = 22.0;
+#[cfg(any(target_os = "macos", test))]
 const RING_R: f32 = 11.5;
 
+#[cfg(any(target_os = "macos", test))]
 const TEXT_SLOT_X: f64 = 39.0;
+#[cfg(any(target_os = "macos", test))]
 const TEXT_SLOT_W: f64 = 98.0;
 
 /// 4x supersampled straight-RGBA renderer with premultiplied accumulation to avoid dark fringing.
@@ -150,6 +184,7 @@ fn render_rgba(w: u32, h: u32, pixel_fn: impl Fn(f32, f32) -> [f32; 4]) -> Vec<u
 }
 
 /// Signed distance to the rounded capsule pill (negative inside).
+#[cfg(any(target_os = "macos", test))]
 fn pill_sdf(x: f32, y: f32) -> f32 {
     let cx = (PILL_X0 + PILL_X1) * 0.5;
     let cy = (PILL_Y0 + PILL_Y1) * 0.5;
@@ -181,6 +216,7 @@ fn blend_white_over(base: [f32; 4], fg_a: f32) -> [f32; 4] {
     ]
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn pill_base(x: f32, y: f32, top_rgb: [f32; 3], bot_rgb: [f32; 3]) -> Option<[f32; 4]> {
     let d = pill_sdf(x, y);
     if d > 0.0 {
@@ -304,11 +340,12 @@ fn composite_white_text(rgba: &mut [u8], w: u32, h: u32, text: &str, slot_x: f64
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), test))]
 fn composite_white_text(_rgba: &mut [u8], _w: u32, _h: u32, _text: &str, _slot_x: f64, _slot_w: f64) {}
 
 /// Fixed-width black transfer pill with white circular progress ring, direction arrow,
 /// and monospaced-digit percentage label (`0%`–`100%`).
+#[cfg(any(target_os = "macos", test))]
 pub fn progress_pill_icon(percent: u8, direction: crate::state::TransferFlow) -> Image<'static> {
     const TOP_RGB: [f32; 3] = [0x16 as f32 / 255.0, 0x16 as f32 / 255.0, 0x18 as f32 / 255.0];
     const BOT_RGB: [f32; 3] = [0x08 as f32 / 255.0, 0x08 as f32 / 255.0, 0x0A as f32 / 255.0];
@@ -376,6 +413,7 @@ pub fn progress_pill_icon(percent: u8, direction: crate::state::TransferFlow) ->
 }
 
 /// Fixed-width completion/failure flash pill matching the transfer pill geometry.
+#[cfg(any(target_os = "macos", test))]
 pub fn flash_pill_icon(ok: bool, label: &str) -> Image<'static> {
     let (top_rgb, bot_rgb) = if ok {
         (
@@ -412,6 +450,121 @@ pub fn flash_pill_icon(ok: bool, label: &str) -> Image<'static> {
 
     composite_white_text(&mut rgba, PILL_W, PILL_H, label, TEXT_SLOT_X, TEXT_SLOT_W);
     Image::new_owned(rgba, PILL_W, PILL_H)
+}
+
+/// Square `44×44` circular progress ring badge for Windows/Linux system trays.
+#[allow(dead_code)]
+pub fn progress_square_icon(percent: u8, direction: crate::state::TransferFlow) -> Image<'static> {
+    const CX: f32 = 22.0;
+    const CY: f32 = 22.0;
+    const DISC_R: f32 = 20.0;
+    const ARC_R: f32 = 14.5;
+    const HALF_W: f32 = 2.6;
+    const TRACK_ALPHA: f32 = 0.28;
+    const INNER_STROKE_R: f32 = 1.9;
+
+    let pct = percent.min(100);
+    let sweep = (pct as f32 / 100.0) * TAU;
+    let end_x = CX + ARC_R * sweep.sin();
+    let end_y = CY - ARC_R * sweep.cos();
+
+    let rgba = render_rgba(SIZE, SIZE, move |x, y| {
+        let dx = x - CX;
+        let dy = y - CY;
+        let r = (dx * dx + dy * dy).sqrt();
+        if r > DISC_R {
+            return [0.0, 0.0, 0.0, 0.0];
+        }
+        let mut col = [0.09, 0.09, 0.11, 0.96];
+        if r >= DISC_R - 1.2 {
+            col = blend_white_over(col, 0.16);
+        }
+
+        let on_ring = (r - ARC_R).abs() <= HALF_W;
+        let ring_a = if pct == 100 {
+            if on_ring { 1.0 } else { 0.0 }
+        } else {
+            let start_cap = ((x - CX).powi(2) + (y - (CY - ARC_R)).powi(2)).sqrt() <= HALF_W;
+            if pct == 0 {
+                if start_cap {
+                    0.75
+                } else if on_ring {
+                    TRACK_ALPHA
+                } else {
+                    0.0
+                }
+            } else {
+                let end_cap = ((x - end_x).powi(2) + (y - end_y).powi(2)).sqrt() <= HALF_W;
+                let theta = dx.atan2(-dy);
+                let cw = if theta < 0.0 { theta + TAU } else { theta };
+                if start_cap || end_cap || (on_ring && cw <= sweep) {
+                    1.0
+                } else if on_ring {
+                    TRACK_ALPHA
+                } else {
+                    0.0
+                }
+            }
+        };
+
+        let arrow_d = match direction {
+            crate::state::TransferFlow::Receiving => dist_segment(x, y, 22.0, 14.5, 22.0, 29.0)
+                .min(dist_segment(x, y, 16.0, 23.0, 22.0, 29.0))
+                .min(dist_segment(x, y, 28.0, 23.0, 22.0, 29.0)),
+            crate::state::TransferFlow::Sending => dist_segment(x, y, 22.0, 29.5, 22.0, 15.0)
+                .min(dist_segment(x, y, 16.0, 21.0, 22.0, 15.0))
+                .min(dist_segment(x, y, 28.0, 21.0, 22.0, 15.0)),
+        };
+        let arrow_a = if arrow_d <= INNER_STROKE_R { 1.0 } else { 0.0 };
+
+        blend_white_over(col, ring_a.max(arrow_a))
+    });
+    Image::new_owned(rgba, SIZE, SIZE)
+}
+
+/// Square `44×44` green check / red alert badge for Windows/Linux system trays.
+#[allow(dead_code)]
+pub fn flash_square_icon(ok: bool) -> Image<'static> {
+    const CX: f32 = 22.0;
+    const CY: f32 = 22.0;
+    const DISC_R: f32 = 20.0;
+
+    let (top_rgb, bot_rgb) = if ok {
+        (
+            [0x34 as f32 / 255.0, 0xC7 as f32 / 255.0, 0x59 as f32 / 255.0],
+            [0x24 as f32 / 255.0, 0xB0 as f32 / 255.0, 0x47 as f32 / 255.0],
+        )
+    } else {
+        (
+            [0xFF as f32 / 255.0, 0x45 as f32 / 255.0, 0x3A as f32 / 255.0],
+            [0xE0 as f32 / 255.0, 0x34 as f32 / 255.0, 0x2A as f32 / 255.0],
+        )
+    };
+
+    let rgba = render_rgba(SIZE, SIZE, move |x, y| {
+        let r = ((x - CX).powi(2) + (y - CY).powi(2)).sqrt();
+        if r > DISC_R {
+            return [0.0, 0.0, 0.0, 0.0];
+        }
+        let t = (y / SIZE as f32).clamp(0.0, 1.0);
+        let col = [
+            top_rgb[0] + (bot_rgb[0] - top_rgb[0]) * t,
+            top_rgb[1] + (bot_rgb[1] - top_rgb[1]) * t,
+            top_rgb[2] + (bot_rgb[2] - top_rgb[2]) * t,
+            1.0,
+        ];
+        let glyph_a = if ok {
+            let d = dist_segment(x, y, 13.0, 22.5, 19.2, 28.8)
+                .min(dist_segment(x, y, 19.2, 28.8, 31.2, 15.8));
+            if d <= 2.6 { 1.0 } else { 0.0 }
+        } else {
+            let bar = dist_segment(x, y, 22.0, 12.5, 22.0, 24.0);
+            let dot = ((x - 22.0).powi(2) + (y - 30.5).powi(2)).sqrt();
+            if bar <= 2.6 || dot <= 2.8 { 1.0 } else { 0.0 }
+        };
+        blend_white_over(col, glyph_a)
+    });
+    Image::new_owned(rgba, SIZE, SIZE)
 }
 
 /// Attention ping: arrows plus a badge dot with an expanding, fading ring.
@@ -534,5 +687,26 @@ mod tests {
             assert!(has_bright_white_in_text_slot(&ok));
             assert!(has_bright_white_in_text_slot(&err));
         }
+    }
+
+    #[test]
+    fn square_tray_icons_render_distinct_states() {
+        let r0 = progress_square_icon(0, TransferFlow::Receiving);
+        let r60 = progress_square_icon(60, TransferFlow::Receiving);
+        let s60 = progress_square_icon(60, TransferFlow::Sending);
+        assert_eq!(r0.width(), SIZE);
+        assert_eq!(r0.height(), SIZE);
+        assert_eq!(pixel(&r0, 0, 0)[3], 0);
+        assert_ne!(r0.rgba(), r60.rgba());
+        assert_ne!(r60.rgba(), s60.rgba());
+
+        let ok = flash_square_icon(true);
+        let err = flash_square_icon(false);
+        assert_eq!(ok.width(), SIZE);
+        assert_eq!(ok.height(), SIZE);
+        let ok_bg = pixel(&ok, 8, 22);
+        let err_bg = pixel(&err, 8, 22);
+        assert!(ok_bg[1] > ok_bg[0] && ok_bg[1] > ok_bg[2]);
+        assert!(err_bg[0] > err_bg[1] && err_bg[0] > err_bg[2]);
     }
 }

@@ -17,6 +17,7 @@ fn main() {
     }
 
     if std::env::var_os("PROTOC").is_none() {
+        #[cfg(unix)]
         for candidate in ["/opt/homebrew/bin/protoc", "/usr/local/bin/protoc"] {
             if std::path::Path::new(candidate).exists() {
                 std::env::set_var("PROTOC", candidate);
@@ -25,7 +26,20 @@ fn main() {
         }
     }
 
+    if std::env::var_os("PROTOC").is_none() && !protoc_in_path() {
+        let vendored =
+            protoc_bin_vendored::protoc_bin_path().expect("vendored protoc unavailable");
+        std::env::set_var("PROTOC", vendored);
+    }
+
     prost_build::Config::new()
         .compile_protos(&protos, &[proto_dir])
         .expect("failed to compile Quick Share protobuf schemas");
+}
+
+fn protoc_in_path() -> bool {
+    let bin = if cfg!(windows) { "protoc.exe" } else { "protoc" };
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file()))
+        .unwrap_or(false)
 }

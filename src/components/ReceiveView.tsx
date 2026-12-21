@@ -1,5 +1,6 @@
 import { Check, FolderOpen, QrCode, ShieldCheck, X } from "lucide-react";
 import { formatBytes, formatEta, formatSpeed } from "../lib/format";
+import { deviceNoun, type Platform } from "../lib/platform";
 import type {
   QrPairingResult,
   TransferProgress,
@@ -10,6 +11,7 @@ import { AttentionCard } from "./CupertinoControls";
 import { DeviceTypeIcon, TwoArrowLogo } from "./Logo";
 
 interface ReceiveViewProps {
+  platform: Platform;
   deviceName: string;
   listenPort: number;
   downloadDir: string;
@@ -26,6 +28,7 @@ interface ReceiveViewProps {
 }
 
 export function ReceiveView({
+  platform,
   deviceName,
   listenPort,
   downloadDir,
@@ -112,7 +115,7 @@ export function ReceiveView({
             </h2>
             <p className="text-[13px] text-[var(--text-secondary)] mt-1.5 leading-relaxed">
               {isListening
-                ? "Open Quick Share on your Android phone, Windows PC, or nearby Mac and choose this Mac to send files, folders, or links."
+                ? `Open Quick Share on your Android phone, Windows PC, or nearby Mac and choose this ${deviceNoun(platform)} to send files, folders, or links.`
                 : "Switch visibility back to Everyone or Trusted Only to appear to nearby devices."}
             </p>
           </div>

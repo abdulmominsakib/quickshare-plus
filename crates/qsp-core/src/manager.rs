@@ -37,15 +37,21 @@ pub struct ManagerConfig {
 
 impl Default for ManagerConfig {
     fn default() -> Self {
+        let fallback_name = if cfg!(target_os = "macos") {
+            "Mac"
+        } else if cfg!(target_os = "windows") {
+            "PC"
+        } else {
+            "Computer"
+        };
         let host = hostname::get()
             .ok()
             .and_then(|h| h.into_string().ok())
-            .unwrap_or_else(|| "Mac".to_string());
-        let short_name = host.split('.').next().unwrap_or("Mac").to_string();
-        let download_dir = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"))
-            .join("Downloads")
+            .unwrap_or_else(|| fallback_name.to_string());
+        let short_name = host.split('.').next().unwrap_or(fallback_name).to_string();
+        let download_dir = dirs::download_dir()
+            .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+            .unwrap_or_else(std::env::temp_dir)
             .join("QuickShare+");
         Self {
             device_name: short_name,
@@ -484,7 +490,14 @@ impl QuickShareManager {
                 .clone()
                 .map(|p| format!("ADB ready at {p}"))
                 .unwrap_or_else(|| {
-                    "ADB not installed (MTP USB hardware detection still active; install android-platform-tools for full high-speed USB browsing).".into()
+                    #[cfg(target_os = "windows")]
+                    {
+                        "ADB not installed (MTP USB hardware detection still active; run `winget install Google.PlatformTools` for full high-speed USB browsing).".into()
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        "ADB not installed (MTP USB hardware detection still active; install android-platform-tools for full high-speed USB browsing).".into()
+                    }
                 }),
         });
 

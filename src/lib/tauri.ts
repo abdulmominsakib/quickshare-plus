@@ -1,3 +1,4 @@
+import { detectPlatform } from "./platform";
 import type {
   AppSettings,
   AppStateSnapshot,
@@ -322,6 +323,7 @@ function mockInvoke<T>(cmd: string, args?: Record<string, unknown>): T {
           },
         ],
         history: mockHistory,
+        platform: detectPlatform(),
       } as T;
     case "list_discovered_devices":
     case "refresh_discovery":
