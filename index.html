@@ -9,6 +9,13 @@
         var a = localStorage.getItem("qsp:appearance");
         var d = a === "dark" || ((a === "system" || !a) && matchMedia("(prefers-color-scheme: dark)").matches);
         document.documentElement.dataset.theme = d ? "dark" : "light";
+        var ua = navigator.userAgent || "";
+        var pl = navigator.platform || "";
+        document.documentElement.dataset.platform = /Win/i.test(pl) || /Windows/i.test(ua)
+          ? "windows"
+          : /Mac/i.test(pl) || /Macintosh|Mac OS X/i.test(ua)
+          ? "macos"
+          : "linux";
       } catch (e) {}
     </script>
   </head>

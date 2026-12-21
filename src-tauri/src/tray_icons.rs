@@ -617,6 +617,7 @@ mod tests {
         [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
     }
 
+    #[cfg(target_os = "macos")]
     fn has_bright_white_in_text_slot(img: &Image<'_>) -> bool {
         for y in 8..36 {
             for x in 40..136 {

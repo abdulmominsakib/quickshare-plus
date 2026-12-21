@@ -21,11 +21,13 @@ import {
 import {
   api,
   isTauri,
+  listenBackendReady,
   listenBackendToast,
   listenAttention,
   listenDragDrop,
   listenEvents,
   listenOutboundStarted,
+  listenPopoverShown,
   listenPrefillText,
   listenShareHandoff,
   listenSettingsUpdated,
@@ -230,27 +232,67 @@ export function App() {
     applyPlatformDataset(platform);
   }, [platform]);
 
+  const hydratedRef = useRef(false);
   const loadInitial = useCallback(async () => {
-    try {
-      const snap = await api.getAppState();
-      if (snap.platform) setPlatform(normalizePlatform(snap.platform));
-      settingsRef.current = snap.settings;
-      setSettings(snap.settings);
-      setListenPort(snap.listenPort);
-      setTrustedDevices(snap.trustedDevices);
-      setHistory(snap.history);
-      const devs = await api.listDiscoveredDevices();
-      setDevices(devs);
-      const usb = await api.usbScanDevices();
-      setUsbCount(usb.devices.length);
-    } catch (err) {
-      notify(String(err), true);
+    const maxAttempts = isTauri() ? 15 : 1;
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        const snap = await api.getAppState();
+        hydratedRef.current = true;
+        if (snap.platform) setPlatform(normalizePlatform(snap.platform));
+        settingsRef.current = snap.settings;
+        setSettings(snap.settings);
+        setListenPort(snap.listenPort);
+        setTrustedDevices(snap.trustedDevices);
+        setHistory(snap.history);
+        const devs = await api.listDiscoveredDevices();
+        setDevices(devs);
+        const usb = await api.usbScanDevices();
+        setUsbCount(usb.devices.length);
+        return;
+      } catch (err) {
+        lastErr = err;
+        if (attempt + 1 < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 150));
+        }
+      }
+    }
+    if (lastErr) {
+      notify(String(lastErr), true);
     }
   }, [notify]);
 
   useEffect(() => {
-    loadInitial();
-  }, [loadInitial]);
+    void loadInitial();
+    let disposed = false;
+    let unlistenReady: (() => void) | undefined;
+    let unlistenShown: (() => void) | undefined;
+    listenBackendReady(() => {
+      if (!disposed) void loadInitial();
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlistenReady = fn;
+    });
+    if (activeShell === "popover") {
+      listenPopoverShown(() => {
+        if (disposed) return;
+        if (!hydratedRef.current) {
+          void loadInitial();
+        } else {
+          api.listDiscoveredDevices().then(setDevices).catch(() => {});
+        }
+      }).then((fn) => {
+        if (disposed) fn();
+        else unlistenShown = fn;
+      });
+    }
+    return () => {
+      disposed = true;
+      unlistenReady?.();
+      unlistenShown?.();
+    };
+  }, [activeShell, loadInitial]);
 
   useEffect(() => {
     let disposed = false;
@@ -812,6 +854,11 @@ export function App() {
       onClearReceiveQr={handleClearReceiveQr}
       onClearHistory={handleClearHistory}
       onOpenFullWindow={handleOpenFullWindow}
+      onHidePopover={() => {
+        if (isTauri()) {
+          api.hidePopover().catch(() => {});
+        }
+      }}
       attention={attention}
       completedNonce={completedNonce}
       onNotify={notify}
@@ -848,7 +895,7 @@ export function App() {
             onOpenReceiveQr={() => setReceiveQrModal(true)}
             onClearReceiveQr={handleClearReceiveQr}
             onOpenDownloads={() =>
-              api.revealInFinder(settings.downloadDir).catch((e) => notify(String(e), true))
+              api.openDownloadDir().catch((e) => notify(String(e), true))
             }
           />
         )}

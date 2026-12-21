@@ -231,7 +231,15 @@ pub fn run() {
             };
 
             let rx = manager.subscribe();
+            #[cfg(target_os = "windows")]
+            let initial_dark_mode = match settings.appearance {
+                crate::state::AppearanceMode::Dark => true,
+                crate::state::AppearanceMode::Light => false,
+                crate::state::AppearanceMode::System => win_platform::is_dark_app_theme(),
+            };
             app.manage(AppState::new(data_dir, manager, settings, trusted, history));
+            // Notify any WebView windows that loaded before `AppState` was managed.
+            let _ = app.emit("qsp:backend-ready", ());
 
             #[cfg(desktop)]
             {
@@ -338,6 +346,13 @@ pub fn run() {
                             popover::remember_tray_rect(app, &rect);
                             popover::toggle_popover(app);
                         }
+                        #[cfg(target_os = "windows")]
+                        TrayIconEvent::DoubleClick {
+                            button: MouseButton::Left,
+                            ..
+                        } => {
+                            commands::show_full_window(app);
+                        }
                         TrayIconEvent::Enter { rect, .. } | TrayIconEvent::Move { rect, .. } => {
                             popover::remember_tray_rect(app, &rect);
                         }
@@ -352,13 +367,13 @@ pub fn run() {
             #[cfg(target_os = "windows")]
             {
                 if let Some(pop) = app.get_webview_window("popover") {
-                    win_platform::apply_window_backdrop(&pop, false);
+                    win_platform::apply_window_backdrop(&pop, false, initial_dark_mode);
                 }
                 if let Some(main) = app.get_webview_window("main") {
-                    win_platform::apply_window_backdrop(&main, true);
+                    win_platform::apply_window_backdrop(&main, true, initial_dark_mode);
                 }
                 if let Some(notif) = app.get_webview_window("notification") {
-                    win_platform::apply_window_backdrop(&notif, false);
+                    win_platform::apply_window_backdrop(&notif, false, initial_dark_mode);
                 }
             }
 
@@ -466,6 +481,7 @@ pub fn run() {
             commands::clear_history,
             commands::reveal_in_finder,
             commands::reveal_items_in_finder,
+            commands::open_download_dir,
             commands::open_paths,
             commands::copy_files_to_clipboard,
             commands::get_active_banner,

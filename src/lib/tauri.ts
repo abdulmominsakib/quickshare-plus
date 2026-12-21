@@ -155,6 +155,13 @@ export async function listenAttention(
   );
 }
 
+/** Fired by the backend once `AppState` is managed and ready for IPC commands. */
+export async function listenBackendReady(cb: () => void): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen("qsp:backend-ready", () => cb());
+}
+
 /** Fired by the backend right before the popover window is revealed. */
 export async function listenPopoverShown(cb: () => void): Promise<() => void> {
   if (!isTauri()) return () => {};
@@ -213,6 +220,7 @@ export const api = {
   clearHistory: () => invoke<void>("clear_history"),
   revealInFinder: (path: string) => invoke<void>("reveal_in_finder", { path }),
   revealItemsInFinder: (paths: string[]) => invoke<void>("reveal_items_in_finder", { paths }),
+  openDownloadDir: () => invoke<void>("open_download_dir"),
   openPaths: (paths: string[]) => invoke<void>("open_paths", { paths }),
   copyFilesToClipboard: (paths: string[]) => invoke<void>("copy_files_to_clipboard", { paths }),
   getActiveBanner: () => invoke<CompletionBanner | null>("get_active_banner"),
@@ -408,6 +416,7 @@ function mockInvoke<T>(cmd: string, args?: Record<string, unknown>): T {
       } as T;
     case "dismiss_banner":
     case "reveal_items_in_finder":
+    case "open_download_dir":
     case "open_paths":
     case "copy_files_to_clipboard":
       return undefined as T;

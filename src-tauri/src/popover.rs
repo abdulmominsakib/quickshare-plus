@@ -9,7 +9,11 @@ use crate::state::{AppState, MutexExt, TrayRect};
 
 pub const TRAY_ID: &str = "main-tray";
 const POPOVER_LOGICAL_WIDTH: f64 = 392.0;
-const POPOVER_FALLBACK_LOGICAL_HEIGHT: f64 = 580.0;
+const POPOVER_FALLBACK_LOGICAL_HEIGHT: f64 = if cfg!(target_os = "windows") {
+    544.0
+} else {
+    580.0
+};
 /// A tray click this soon after the popover was blur-hidden is the click that caused the blur.
 const BLUR_TOGGLE_GRACE_MS: u64 = 350;
 

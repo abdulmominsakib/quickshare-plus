@@ -38,6 +38,7 @@ import {
   clipboardShortcutLabel,
   fileManagerName,
   isMac,
+  isWindows,
   type Platform,
 } from "../lib/platform";
 import type {
@@ -109,6 +110,7 @@ interface MenuBarPopoverProps {
   onClearReceiveQr: () => void;
   onClearHistory: () => Promise<void>;
   onOpenFullWindow: () => void;
+  onHidePopover: () => void;
   onNotify: (msg: string, isError?: boolean, extra?: { durationMs?: number }) => void;
   attention?: { transferId: string; nonce: number } | null;
   completedNonce?: number | null;
@@ -147,6 +149,7 @@ export function MenuBarPopover({
   onClearReceiveQr,
   onClearHistory,
   onOpenFullWindow,
+  onHidePopover,
   onNotify,
   attention = null,
   completedNonce = null,
@@ -204,8 +207,7 @@ export function MenuBarPopover({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [nameDraft]);
 
-  // Entrance: the backend fades the whole window in natively; the content just
-  // drops a few pixels from the tray. Fires once per show (not on every refocus).
+  // Entrance: slide down from macOS top menu bar, or slide up from Windows bottom taskbar.
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let cancelled = false;
@@ -213,9 +215,10 @@ export function MenuBarPopover({
       const el = rootRef.current;
       if (!el || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
       el.getAnimations().forEach((a) => a.cancel());
+      const startY = isWindows(platform) ? "8px" : "-5px";
       el.animate(
-        [{ transform: "translateY(-5px) scale(0.985)" }, { transform: "none" }],
-        { duration: 200, easing: "cubic-bezier(0.2, 0.9, 0.3, 1)" }
+        [{ transform: `translateY(${startY}) scale(0.985)` }, { transform: "none" }],
+        { duration: 190, easing: "cubic-bezier(0.2, 0.9, 0.3, 1)" }
       );
     }).then((u) => {
       if (cancelled) u();
@@ -225,7 +228,23 @@ export function MenuBarPopover({
       cancelled = true;
       unlisten?.();
     };
-  }, []);
+  }, [platform]);
+
+  // Dismiss popover (or exit Settings) with Escape.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA") return;
+      if (showSettings) {
+        setShowSettings(false);
+      } else if (incomingRequests.length === 0) {
+        onHidePopover();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showSettings, incomingRequests.length, onHidePopover]);
 
   const [launchAtLogin, setLaunchAtLogin] = useState<boolean | null>(null);
   useEffect(() => {
@@ -419,6 +438,19 @@ export function MenuBarPopover({
           <button onClick={onOpenFullWindow} className="cu-icon-btn" title="Open Full Window">
             <Maximize2 className="w-4 h-4" strokeWidth={1.75} />
           </button>
+          {!isMac(platform) && (
+            <>
+              <span className="w-px h-3.5 bg-[var(--border-hairline)] mx-0.5" aria-hidden="true" />
+              <button
+                onClick={onHidePopover}
+                className="cu-icon-btn cu-close-btn"
+                title="Close (Esc)"
+                aria-label="Close popover"
+              >
+                <X className="w-4 h-4" strokeWidth={1.85} />
+              </button>
+            </>
+          )}
         </div>
       </header>
 
@@ -561,7 +593,11 @@ export function MenuBarPopover({
                     >
                       <span className="shrink-0">Save Folder</span>
                       <span className="ml-auto text-[12px] text-[var(--text-secondary)] truncate flex items-center gap-1">
-                        {settings.downloadDir.split(/[\\/]/).filter(Boolean).slice(-2).join("/")}
+                        {settings.downloadDir
+                          .split(/[\\/]/)
+                          .filter(Boolean)
+                          .slice(-2)
+                          .join(isWindows(platform) ? "\\" : "/")}
                         <ChevronRight className="w-3.5 h-3.5 text-[var(--text-tertiary)] shrink-0" strokeWidth={1.75} />
                       </span>
                     </button>
@@ -750,7 +786,11 @@ export function MenuBarPopover({
                     : "Receiving Off"}
                 </div>
                 <div className="text-[11px] text-[var(--text-secondary)] mt-0.5 tabular-nums">
-                  {isListening ? `Port ${listenPort} • Ready on local Wi-Fi` : "Hidden from nearby peers"}
+                  {isListening
+                    ? listenPort > 0
+                      ? `Port ${listenPort} • Ready on local Wi-Fi`
+                      : "Starting local Wi-Fi…"
+                    : "Hidden from nearby peers"}
                 </div>
 
                 <div className="w-full mt-3">
@@ -859,7 +899,7 @@ export function MenuBarPopover({
                 </button>
                 <button
                   onClick={() =>
-                    api.revealInFinder(settings.downloadDir).catch((e) => onNotify(String(e), true))
+                    api.openDownloadDir().catch((e) => onNotify(String(e), true))
                   }
                   className="cu-row"
                 >
@@ -870,6 +910,37 @@ export function MenuBarPopover({
                   <ChevronRight className="w-3.5 h-3.5 text-[var(--text-tertiary)]" strokeWidth={1.75} />
                 </button>
               </div>
+
+              {incomingRequests.length === 0 && (
+                sortedDevices.length > 0 ? (
+                  <button
+                    onClick={() => setTab("send")}
+                    className="cu-group cu-row !rounded-[10px] !py-2 !px-3"
+                  >
+                    <span className="w-2 h-2 rounded-full bg-[var(--green)] shrink-0" />
+                    <span className="flex-1 text-[12px] text-[var(--text-secondary)] truncate">
+                      <strong className="font-medium text-[var(--text-primary)]">
+                        {sortedDevices.length} nearby device{sortedDevices.length === 1 ? "" : "s"}
+                      </strong>{" "}
+                      ready to receive
+                    </span>
+                    <span className="text-[11.5px] font-medium text-[var(--accent)] shrink-0">
+                      Send →
+                    </span>
+                  </button>
+                ) : (
+                  <div className="rounded-[10px] border border-dashed border-[var(--border-hairline)] bg-[var(--bg-surface)]/45 px-3 py-2.5 text-center space-y-0.5">
+                    <div className="text-[11.5px] font-medium text-[var(--text-secondary)]">
+                      Drop files or folders here to send
+                    </div>
+                    {isWindows(platform) && (
+                      <div className="text-[10.5px] text-[var(--text-tertiary)]">
+                        Or right-click any file in Explorer → Send with QuickShare+
+                      </div>
+                    )}
+                  </div>
+                )
+              )}
             </div>
           ) : tab === "send" ? (
             <div className="space-y-3">

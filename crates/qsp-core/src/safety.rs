@@ -288,7 +288,7 @@ pub fn temporary_part_path(destination: &Path) -> PathBuf {
     parent.join(format!("{PARTIAL_PREFIX}{}.{PARTIAL_EXTENSION}", Uuid::new_v4()))
 }
 
-fn normalize_for_prefix(p: &Path) -> PathBuf {
+pub fn normalize_for_prefix(p: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         if let Some(s) = p.to_str() {
@@ -429,11 +429,7 @@ pub fn available_disk_bytes(dir: &Path) -> Option<u64> {
     {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-        let check_dir = if dir.exists() {
-            dir.to_path_buf()
-        } else {
-            dir.parent().map(Path::to_path_buf)?
-        };
+        let check_dir = dir.ancestors().find(|a| a.exists())?.to_path_buf();
         let wide: Vec<u16> = check_dir
             .as_os_str()
             .encode_wide()

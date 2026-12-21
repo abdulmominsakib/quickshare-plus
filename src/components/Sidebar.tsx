@@ -74,7 +74,10 @@ export function Sidebar({
           <div className="h-4 w-full" />
         )}
 
-        <div className="px-4 pb-5 flex items-center gap-2.5" data-tauri-drag-region>
+        <div
+          className="px-4 pb-5 flex items-center gap-2.5"
+          {...(isMac(platform) ? { "data-tauri-drag-region": true } : {})}
+        >
           <div className="w-8 h-8 rounded-[9px] bg-[var(--bg-surface-elevated)] border border-[var(--border-hairline)] flex items-center justify-center shadow-xs">
             <TwoArrowLogo size={20} />
           </div>

@@ -664,6 +664,7 @@ pub fn clear_history(state: State<'_, AppState>) {
 
 #[tauri::command]
 pub fn reveal_in_finder(app: AppHandle, path: PathBuf) -> Result<(), String> {
+    let path = qsp_core::safety::normalize_for_prefix(&path);
     if !path.exists() {
         return Err("File or folder no longer exists on disk.".into());
     }
@@ -674,7 +675,11 @@ pub fn reveal_in_finder(app: AppHandle, path: PathBuf) -> Result<(), String> {
 
 #[tauri::command]
 pub fn reveal_items_in_finder(app: AppHandle, paths: Vec<PathBuf>) -> Result<(), String> {
-    let existing: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
+    let existing: Vec<PathBuf> = paths
+        .into_iter()
+        .map(|p| qsp_core::safety::normalize_for_prefix(&p))
+        .filter(|p| p.exists())
+        .collect();
     if existing.is_empty() {
         return Err("File or folder no longer exists on disk.".into());
     }
@@ -684,8 +689,21 @@ pub fn reveal_items_in_finder(app: AppHandle, paths: Vec<PathBuf>) -> Result<(),
 }
 
 #[tauri::command]
+pub fn open_download_dir(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let dir = qsp_core::safety::normalize_for_prefix(&state.settings.read_safe().download_dir);
+    let _ = std::fs::create_dir_all(&dir);
+    app.opener()
+        .open_path(dir.to_string_lossy().into_owned(), None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn open_paths(app: AppHandle, paths: Vec<PathBuf>) -> Result<(), String> {
-    let existing: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
+    let existing: Vec<PathBuf> = paths
+        .into_iter()
+        .map(|p| qsp_core::safety::normalize_for_prefix(&p))
+        .filter(|p| p.exists())
+        .collect();
     if existing.is_empty() {
         return Err("File or folder no longer exists on disk.".into());
     }

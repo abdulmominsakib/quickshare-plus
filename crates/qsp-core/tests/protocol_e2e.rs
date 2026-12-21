@@ -76,7 +76,7 @@ fn test_ukey2_pin_and_secure_channel_roundtrip() {
 
 #[test]
 fn test_endpoint_info_and_qr_codes() {
-    let ep = [b'A', b'7', b'k', b'2'];
+    let ep = *b"A7k2";
     let inst = format_mdns_instance_name(&ep);
     assert_eq!(parse_mdns_endpoint_id(&inst).as_deref(), Some("A7k2"));
 
@@ -264,6 +264,13 @@ async fn test_e2e_loopback_multifile_and_25mb_throughput() {
     let rx_done = rx_done.unwrap();
     assert_eq!(rx_done.direction, TransferDirection::Inbound);
     assert_eq!(rx_done.saved_paths.len(), 2);
+    for p in &rx_done.saved_paths {
+        assert!(
+            !p.to_string_lossy().starts_with(r"\\?\"),
+            "saved_paths must not leak Windows verbatim prefix: {}",
+            p.display()
+        );
+    }
 
     let rx_big = recv_dir.join("payload_25mb.bin");
     let rx_small = recv_dir.join("ProjectBundle").join("sub").join("notes.md");
@@ -743,6 +750,9 @@ fn test_device_fingerprint_normalization_and_guards() {
         "Android",
         "Quick Share",
         "Mac",
+        "PC",
+        "Windows",
+        "Computer",
         "Tablet",
         "Laptop",
         "Device",
