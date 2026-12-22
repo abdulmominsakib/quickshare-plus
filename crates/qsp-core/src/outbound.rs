@@ -29,7 +29,6 @@ use crate::proto::offline::{
     connection_request_frame::Medium,
     connection_response_frame::ResponseStatus,
     offline_frame::Version as OfflineVersion,
-    os_info::OsType,
     payload_transfer_frame::{
         payload_chunk::Flags as ChunkFlags, payload_header::PayloadType, PacketType, PayloadChunk,
         PayloadHeader,
@@ -228,7 +227,7 @@ async fn connect_and_handshake(
                     handshake_data: None,
                     response: Some(ResponseStatus::Accept as i32),
                     os_info: Some(OsInfo {
-                        r#type: Some(OsType::Apple as i32),
+                        r#type: Some(crate::inbound::local_os_type() as i32),
                     }),
                     multiplex_socket_bitmask: None,
                     nearby_connections_version: None,

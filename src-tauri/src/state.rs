@@ -540,7 +540,26 @@ fn write_json<T: Serialize>(path: &std::path::Path, val: &T) -> std::io::Result<
         f.write_all(&json)?;
         f.sync_all()?;
     }
-    std::fs::rename(&tmp, path)
+    #[cfg(windows)]
+    {
+        for attempt in 0..4 {
+            match std::fs::rename(&tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if attempt < 3
+                        && e.kind() == std::io::ErrorKind::PermissionDenied =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(&tmp, path)
+    }
 }
 
 #[cfg(test)]

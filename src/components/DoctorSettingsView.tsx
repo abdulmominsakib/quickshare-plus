@@ -48,7 +48,22 @@ export function DoctorSettingsView({
   const [nameDraft, setNameDraft] = useState(settings.deviceName);
   const [doctor, setDoctor] = useState<DoctorReport | null>(null);
   const [copiedReport, setCopiedReport] = useState(false);
+  const [launchAtLogin, setLaunchAtLogin] = useState<boolean | null>(null);
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    api.getLaunchAtLogin().then(setLaunchAtLogin).catch(() => setLaunchAtLogin(false));
+  }, []);
+
+  const toggleLaunchAtLogin = async (next: boolean) => {
+    setLaunchAtLogin(next);
+    try {
+      setLaunchAtLogin(await api.setLaunchAtLogin(next));
+    } catch (err) {
+      setLaunchAtLogin(!next);
+      onNotify(String(err), true);
+    }
+  };
 
   useEffect(() => {
     return () => {
@@ -209,11 +224,19 @@ export function DoctorSettingsView({
           {/* Security & Trust Toggles */}
           <div className="glass-card rounded-2xl p-4 space-y-3.5">
             <ToggleRow
-              title="Auto-accept from Trusted Devices"
-              subtitle="Skip approval prompt for devices you explicitly marked as trusted"
-              checked={settings.autoAcceptTrusted}
-              onChange={(v) => onSaveSettings({ ...settings, autoAcceptTrusted: v })}
+              title="Start at Login"
+              subtitle={`Launch QuickShare+ quietly in the background when you sign in to ${osDisplayName(platform)}`}
+              checked={launchAtLogin ?? false}
+              onChange={toggleLaunchAtLogin}
             />
+            <div className="border-t border-[var(--border-hairline)] pt-3.5">
+              <ToggleRow
+                title="Auto-accept from Trusted Devices"
+                subtitle="Skip approval prompt for devices you explicitly marked as trusted"
+                checked={settings.autoAcceptTrusted}
+                onChange={(v) => onSaveSettings({ ...settings, autoAcceptTrusted: v })}
+              />
+            </div>
             <div className="border-t border-[var(--border-hairline)] pt-3.5">
               <ToggleRow
                 title="Auto-accept QR-paired sessions"

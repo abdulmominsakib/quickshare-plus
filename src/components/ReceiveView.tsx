@@ -56,7 +56,9 @@ export function ReceiveView({
           </h1>
           <p className="text-[12.5px] text-[var(--text-secondary)]">
             {isListening
-              ? `Visible as "${deviceName}" on port ${listenPort}`
+              ? listenPort > 0
+                ? `Visible as "${deviceName}" on port ${listenPort}`
+                : `Starting Quick Share as "${deviceName}"…`
               : "Receiving is paused"}
           </p>
         </div>

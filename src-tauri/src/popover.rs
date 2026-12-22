@@ -9,7 +9,11 @@ use crate::state::{AppState, MutexExt, TrayRect};
 
 pub const TRAY_ID: &str = "main-tray";
 const POPOVER_LOGICAL_WIDTH: f64 = 392.0;
-const POPOVER_FALLBACK_LOGICAL_HEIGHT: f64 = 580.0;
+const POPOVER_FALLBACK_LOGICAL_HEIGHT: f64 = if cfg!(target_os = "windows") {
+    544.0
+} else {
+    580.0
+};
 /// A tray click this soon after the popover was blur-hidden is the click that caused the blur.
 const BLUR_TOGGLE_GRACE_MS: u64 = 350;
 
@@ -188,8 +192,8 @@ fn ns_window(pop: &tauri::WebviewWindow) -> Option<&objc2_app_kit::NSWindow> {
     unsafe { (ptr as *const objc2_app_kit::NSWindow).as_ref() }
 }
 
-/// Hide any app window. Every hide goes through here: on Windows, windows revealed without
-/// activation are still "hidden" to tao, so its own `hide()` alone would do nothing.
+/// Hide any app window. Every hide goes through here: on Windows, tao skips
+/// `hide()` whenever it believes the window is already hidden, so make sure natively too.
 /// Call on the main thread.
 pub fn hide_window(win: &tauri::Window) {
     let _ = win.hide();

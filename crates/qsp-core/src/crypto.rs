@@ -517,12 +517,15 @@ pub fn device_fingerprint(name: &str, device_type: crate::types::DeviceType) -> 
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase();
-    const GENERIC_NAMES: [&str; 8] = [
+    const GENERIC_NAMES: [&str; 11] = [
         "nearby device",
         "phone",
         "tablet",
         "laptop",
         "mac",
+        "pc",
+        "windows",
+        "computer",
         "android",
         "quick share",
         "device",

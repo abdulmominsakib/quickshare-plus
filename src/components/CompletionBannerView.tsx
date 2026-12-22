@@ -20,6 +20,7 @@ import {
 import {
   api,
   isTauri,
+  listenBackendReady,
   listenBannerShow,
   listenSettingsUpdated,
   writeClipboardText,
@@ -75,27 +76,38 @@ export function CompletionBannerView() {
   // Keep light/dark theme in sync with app settings & OS preference
   useEffect(() => {
     let disposed = false;
-    api
-      .getAppState()
-      .then((snap) => {
-        if (!disposed) {
-          setAppearance(snap.settings.appearance);
-          if (snap.platform) setPlatform(normalizePlatform(snap.platform));
-        }
-      })
-      .catch(() => {});
+    const hydrate = () => {
+      api
+        .getAppState()
+        .then((snap) => {
+          if (!disposed) {
+            setAppearance(snap.settings.appearance);
+            if (snap.platform) setPlatform(normalizePlatform(snap.platform));
+          }
+        })
+        .catch(() => {});
+    };
+    hydrate();
 
     let unlisten: (() => void) | undefined;
+    let unlistenReady: (() => void) | undefined;
     listenSettingsUpdated((next) => {
       if (!disposed) setAppearance(next.appearance);
     }).then((fn) => {
       if (disposed) fn();
       else unlisten = fn;
     });
+    listenBackendReady(() => {
+      if (!disposed) hydrate();
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlistenReady = fn;
+    });
 
     return () => {
       disposed = true;
       unlisten?.();
+      unlistenReady?.();
     };
   }, []);
 

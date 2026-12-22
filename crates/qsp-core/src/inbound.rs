@@ -44,8 +44,8 @@ use crate::proto::sharing_nearby::{
 };
 use crate::qr::QuickShareQrCode;
 use crate::safety::{
-    commit_no_replace, create_dirs_inside_root, display_path, has_enough_disk_space, safe_destination_path,
-    temporary_part_path,
+    commit_no_replace, create_dirs_inside_root, has_enough_disk_space, normalize_for_prefix,
+    safe_destination_path, temporary_part_path,
 };
 use crate::types::{
     CompletedTransfer, DeviceType, IncomingFileMeta, IncomingTextMeta, QspEvent, RemoteDeviceInfo,
@@ -243,7 +243,7 @@ pub async fn run_inbound_session(
                 handshake_data: None,
                 response: Some(ResponseStatus::Accept as i32),
                 os_info: Some(OsInfo {
-                    r#type: Some(OsType::Apple as i32),
+                    r#type: Some(local_os_type() as i32),
                 }),
                 multiplex_socket_bitmask: None,
                 nearby_connections_version: None,
@@ -466,8 +466,10 @@ where
     }
 
     std::fs::create_dir_all(&config.download_dir)?;
-    let download_root = std::fs::canonicalize(&config.download_dir)
-        .unwrap_or_else(|_| config.download_dir.clone());
+    let download_root = normalize_for_prefix(
+        &std::fs::canonicalize(&config.download_dir)
+            .unwrap_or_else(|_| config.download_dir.clone()),
+    );
 
     let mut files_map: HashMap<i64, PendingInboundFile> = HashMap::new();
     let mut files_meta_list: Vec<IncomingFileMeta> = Vec::new();
@@ -508,7 +510,7 @@ where
                 name: display_name,
                 size: size_u64,
                 mime_type: mime,
-                destination_path: Some(display_path(&dest)),
+                destination_path: Some(dest.clone()),
             };
             files_meta_list.push(meta.clone());
             files_map.insert(
@@ -894,7 +896,7 @@ where
                                     .await
                                     .map_err(|_| QspError::Protocol("Disk writer dropped".into()))??;
 
-                                saved_paths.push(display_path(&final_path));
+                                saved_paths.push(final_path);
                                 completed_files += 1;
                                 // Post-commit: the file is safely on disk, so an ack write failure must not fail the receive.
                                 if let Err(e) = send_payload_ack(send_encrypted, header).await {
@@ -1265,4 +1267,19 @@ pub fn rand_id() -> i64 {
     let mut b = [0u8; 8];
     OsRng.fill_bytes(&mut b);
     i64::from_le_bytes(b)
+}
+
+pub(crate) fn local_os_type() -> OsType {
+    #[cfg(target_os = "macos")]
+    {
+        OsType::Apple
+    }
+    #[cfg(target_os = "windows")]
+    {
+        OsType::Windows
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        OsType::Linux
+    }
 }

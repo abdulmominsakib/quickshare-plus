@@ -3,7 +3,7 @@ name = "quickshare-plus"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Minimalist, blazing-fast Quick Share and Android file transfer for macOS"
+description = "Minimalist, blazing-fast Quick Share and Android file transfer for macOS and Windows"
 
 [lib]
 name = "quickshare_plus_lib"
