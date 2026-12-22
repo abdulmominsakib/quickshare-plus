@@ -45,6 +45,7 @@
 - **Send & Receive QR Pairing** — Full `https://quickshare.google/qrcode#key=...` QR code pairing to connect directly over Wi-Fi without relying on Bluetooth discovery.
 - **Android USB Storage Browser** — Built-in ADB file browser (pull, push, create folder, delete, live storage meter) alongside macOS USB hardware detection.
 - **Menu Bar Popover & Full Window** — Lives quietly in your macOS menu bar with live transfer progress and expands into a full workspace with Light, Dark, and System themes.
+- **Built-in Updates** — An **Update** button appears when a new version is released; one click downloads it, verifies its signature, and restarts. It never interrupts a running transfer.
 - **Connection Doctor** — Built-in live diagnostics for local network interfaces, TCP listener status, mDNS service discovery, download storage, and ADB readiness.
 
 ## Screenshots
@@ -139,12 +140,6 @@ pnpm build
 ```bash
 # Build local .app and .dmg bundles
 pnpm tauri build --bundles app,dmg
-```
-
-To produce a Developer ID-signed, Apple-notarized, and stapled release build, copy [`.env.example`](.env.example) to `.env`, fill in your Apple Developer credentials, and run:
-
-```bash
-./scripts/release.sh
 ```
 
 ## License

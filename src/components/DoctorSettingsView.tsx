@@ -18,7 +18,9 @@ import {
   type Platform,
 } from "../lib/platform";
 import { api, writeClipboardText } from "../lib/tauri";
+import type { Updates } from "../lib/useUpdates";
 import { CupertinoSegmented, CupertinoSwitch, SoundPreview } from "./CupertinoControls";
+import { UpdateRow } from "./UpdateControls";
 import type {
   AppearanceMode,
   AppSettings,
@@ -33,6 +35,7 @@ interface DoctorSettingsViewProps {
   trustedDevices: TrustedDevice[];
   onSaveSettings: (next: AppSettings) => Promise<void>;
   onRemoveTrusted: (fingerprint: string) => Promise<void>;
+  updates: Updates;
   onNotify: (msg: string, isError?: boolean, extra?: { durationMs?: number }) => void;
 }
 
@@ -42,6 +45,7 @@ export function DoctorSettingsView({
   trustedDevices,
   onSaveSettings,
   onRemoveTrusted,
+  updates,
   onNotify,
 }: DoctorSettingsViewProps) {
   const [subTab, setSubTab] = useState<"settings" | "doctor">("settings");
@@ -317,6 +321,21 @@ export function DoctorSettingsView({
                 onChange={(v) => onSaveSettings({ ...settings, clipboardShortcutEnabled: v })}
               />
             </div>
+          </div>
+
+          {/* Updates */}
+          <div className="glass-card rounded-2xl p-4 space-y-3.5">
+            <UpdateRow updates={updates} />
+            {updates.status?.supported && (
+              <div className="border-t border-[var(--border-hairline)] pt-3.5">
+                <ToggleRow
+                  title="Check for Updates Automatically"
+                  subtitle="Look for a new version on GitHub a few times a day. Nothing is installed until you choose to"
+                  checked={settings.autoCheckUpdates}
+                  onChange={(v) => onSaveSettings({ ...settings, autoCheckUpdates: v })}
+                />
+              </div>
+            )}
           </div>
 
           {/* Trusted Devices */}

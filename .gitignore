@@ -11,3 +11,7 @@ src-tauri/gen/
 
 # Marketing videos, renders and assets (local only)
 marketing/
+private/
+# Release scripts (local only)
+scripts/release.sh
+scripts/release_to_github.sh

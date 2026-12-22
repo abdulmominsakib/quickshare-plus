@@ -131,12 +131,31 @@ export interface AppSettings {
   notificationsEnabled: boolean;
   soundEnabled: boolean;
   showInDock: boolean;
+  autoCheckUpdates: boolean;
   appearance: AppearanceMode;
   favoriteDeviceIds: string[];
   autoCopyClipboard: AutoCopyMode;
   skipSensitiveClipboard: boolean;
   clipboardShortcutEnabled: boolean;
   lastTextTargetId?: string | null;
+}
+
+export interface UpdateStatus {
+  /** False when something else updates the app (Microsoft Store). */
+  supported: boolean;
+  currentVersion: string;
+  phase:
+    | "idle"
+    | "checking"
+    | "up_to_date"
+    | "available"
+    | "downloading"
+    | "waiting"
+    | "installing";
+  /** The newer version, once one is known. */
+  version: string | null;
+  percent: number;
+  error: string | null;
 }
 
 export interface QuickClipboardResult {

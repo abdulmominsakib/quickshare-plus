@@ -47,6 +47,15 @@ pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     qsp_core::safety::normalize_for_prefix(path)
 }
 
+/// Whether the app runs from an MSIX package (the Microsoft Store build).
+pub fn is_packaged() -> bool {
+    use windows_sys::Win32::Foundation::APPMODEL_ERROR_NO_PACKAGE;
+    use windows_sys::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
+    let mut len = 0u32;
+    // SAFETY: a zero length with a null buffer only asks whether there is a package name.
+    unsafe { GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) != APPMODEL_ERROR_NO_PACKAGE }
+}
+
 fn read_personalize_dword(value_name: &str) -> Option<u32> {
     let subkey = to_wide_null(OsStr::new(
         r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",

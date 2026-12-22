@@ -6,8 +6,10 @@ import {
   Usb,
 } from "lucide-react";
 import { isMac, type Platform } from "../lib/platform";
+import type { Updates } from "../lib/useUpdates";
 import type { VisibilityMode } from "../types";
 import { TwoArrowLogo } from "./Logo";
+import { UpdateButton } from "./UpdateControls";
 
 export type NavTab = "receive" | "send" | "usb" | "activity" | "settings";
 
@@ -20,6 +22,7 @@ interface SidebarProps {
   activeTransfersCount: number;
   usbCount: number;
   deviceName: string;
+  updates: Updates;
 }
 
 export function Sidebar({
@@ -31,6 +34,7 @@ export function Sidebar({
   activeTransfersCount,
   usbCount,
   deviceName,
+  updates,
 }: SidebarProps) {
   const navItems: Array<{
     id: NavTab;
@@ -127,6 +131,7 @@ export function Sidebar({
       </div>
 
       <div className="p-3.5 border-t border-[var(--border-hairline)]">
+        <UpdateButton updates={updates} className="cu-btn-lg w-full mb-2.5" />
         <div className="flex items-center gap-2 px-2 py-1.5 rounded-lg bg-[var(--bg-subtle)]">
           <span className={`w-2 h-2 rounded-full shrink-0 ${statusColor}`} />
           <div className="min-w-0">

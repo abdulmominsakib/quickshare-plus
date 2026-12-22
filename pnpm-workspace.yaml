@@ -1,2 +1,5 @@
 onlyBuiltDependencies:
   - esbuild
+# pnpm 11+ reads this instead of onlyBuiltDependencies.
+allowBuilds:
+  esbuild: true

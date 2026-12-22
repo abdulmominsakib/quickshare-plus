@@ -41,6 +41,7 @@ import {
   isWindows,
   type Platform,
 } from "../lib/platform";
+import type { Updates } from "../lib/useUpdates";
 import type {
   AppearanceMode,
   AppSettings,
@@ -68,6 +69,7 @@ import {
   SoundPreview,
 } from "./CupertinoControls";
 import { DeviceTypeIcon, TwoArrowLogo } from "./Logo";
+import { UpdateButton, UpdateRow } from "./UpdateControls";
 
 export type PopoverTab = "receive" | "send" | "usb" | "activity";
 
@@ -114,6 +116,7 @@ interface MenuBarPopoverProps {
   onNotify: (msg: string, isError?: boolean, extra?: { durationMs?: number }) => void;
   attention?: { transferId: string; nonce: number } | null;
   completedNonce?: number | null;
+  updates: Updates;
 }
 
 export function MenuBarPopover({
@@ -153,6 +156,7 @@ export function MenuBarPopover({
   onNotify,
   attention = null,
   completedNonce = null,
+  updates,
 }: MenuBarPopoverProps) {
   const [tab, setTab] = useState<PopoverTab>("receive");
   const [showSettings, setShowSettings] = useState(false);
@@ -422,6 +426,7 @@ export function MenuBarPopover({
               Quit
             </button>
           )}
+          {!showSettings && <UpdateButton updates={updates} className="!px-2.5 mr-1" />}
           {!showSettings && (
             <button onClick={onOpenSendQr} className="cu-icon-btn" title="Show Quick Share QR">
               <QrCode className="w-4 h-4" strokeWidth={1.75} />
@@ -687,6 +692,20 @@ export function MenuBarPopover({
                           { id: "dark", label: "Dark" },
                         ]}
                       />
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="cu-section-title px-1">Updates</div>
+                    <div className="cu-group cu-list overflow-hidden">
+                      <UpdateRow updates={updates} compact />
+                      {updates.status?.supported && (
+                        <SettingToggle
+                          label="Check Automatically"
+                          checked={settings.autoCheckUpdates}
+                          onChange={(v) => onSaveSettings({ ...settings, autoCheckUpdates: v })}
+                        />
+                      )}
                     </div>
                   </div>
 

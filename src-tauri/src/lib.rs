@@ -6,6 +6,7 @@ mod sounds;
 mod state;
 mod tray;
 mod tray_icons;
+mod updater;
 #[cfg(target_os = "windows")]
 mod win_platform;
 
@@ -239,6 +240,8 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updater::UpdateManager::new())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--background"]),
@@ -417,6 +420,7 @@ pub fn run() {
 
             tray::spawn_driver(app.handle().clone(), tray.id().clone());
             banner::configure_banner_window(app.handle());
+            updater::spawn_auto_check(app.handle().clone());
 
             #[cfg(target_os = "windows")]
             {
@@ -576,6 +580,9 @@ pub fn run() {
             commands::set_launch_at_login,
             commands::take_pending_share,
             commands::quit_app,
+            updater::get_update_status,
+            updater::check_for_updates,
+            updater::install_update,
         ])
         .build(tauri::generate_context!())
         .map(|app| {

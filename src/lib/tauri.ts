@@ -15,6 +15,7 @@ import type {
   TextKind,
   TrayActivityState,
   TrustedDevice,
+  UpdateStatus,
   UsbEntry,
   UsbScanResult,
   UsbTransferResult,
@@ -178,7 +179,17 @@ export async function listenBannerShow(
   return listen<CompletionBanner>("qsp:banner-show", (event) => cb(event.payload));
 }
 
+/** Fired by the backend whenever the update state changes. */
+export async function listenUpdateStatus(cb: (status: UpdateStatus) => void): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<UpdateStatus>("qsp:update-status", (event) => cb(event.payload));
+}
+
 export const api = {
+  getUpdateStatus: () => invoke<UpdateStatus>("get_update_status"),
+  checkForUpdates: () => invoke<UpdateStatus>("check_for_updates"),
+  installUpdate: () => invoke<void>("install_update"),
   getLaunchAtLogin: () => invoke<boolean>("get_launch_at_login"),
   setLaunchAtLogin: (enabled: boolean) => invoke<boolean>("set_launch_at_login", { enabled }),
   takePendingShare: () => invoke<ShareHandoff | null>("take_pending_share"),
@@ -260,6 +271,7 @@ const mockSettings: AppSettings = {
   notificationsEnabled: true,
   soundEnabled: true,
   showInDock: false,
+  autoCheckUpdates: true,
   appearance: "system",
   favoriteDeviceIds: ["pix9"],
   autoCopyClipboard: "trusted_only",
@@ -316,6 +328,19 @@ const mockHistory: HistoryEntry[] = [
 
 function mockInvoke<T>(cmd: string, args?: Record<string, unknown>): T {
   switch (cmd) {
+    case "get_update_status":
+    case "check_for_updates": {
+      // `?update=1` previews the "update available" state.
+      const available = new URLSearchParams(window.location.search).has("update");
+      return {
+        supported: true,
+        currentVersion: "1.6.0",
+        phase: available ? "available" : cmd === "check_for_updates" ? "up_to_date" : "idle",
+        version: available ? "1.7.0" : null,
+        percent: 0,
+        error: null,
+      } satisfies UpdateStatus as T;
+    }
     case "get_launch_at_login":
       return false as T;
     case "set_launch_at_login":

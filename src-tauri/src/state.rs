@@ -152,6 +152,8 @@ pub struct AppSettings {
     pub sound_enabled: bool,
     #[serde(default)]
     pub show_in_dock: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
 }
 
 impl AppSettings {
@@ -194,6 +196,7 @@ impl Default for AppSettings {
             last_text_target_id: None,
             sound_enabled: true,
             show_in_dock: false,
+            auto_check_updates: true,
         }
     }
 }

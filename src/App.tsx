@@ -11,6 +11,7 @@ import { SendView } from "./components/SendView";
 import { type NavTab, Sidebar } from "./components/Sidebar";
 import { UsbView } from "./components/UsbView";
 import { formatBytes, formatSpeed } from "./lib/format";
+import { useUpdates } from "./lib/useUpdates";
 import {
   applyPlatformDataset,
   detectPlatform,
@@ -95,6 +96,7 @@ export function App() {
     notificationsEnabled: true,
     soundEnabled: true,
     showInDock: false,
+    autoCheckUpdates: true,
     appearance: queryTheme ?? "system",
     favoriteDeviceIds: [],
     autoCopyClipboard: "trusted_only",
@@ -204,6 +206,8 @@ export function App() {
     },
     [scheduleToastDismiss]
   );
+
+  const updates = useUpdates(notify);
 
   useEffect(() => {
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
@@ -894,6 +898,7 @@ export function App() {
       }}
       attention={attention}
       completedNonce={completedNonce}
+      updates={updates}
       onNotify={notify}
     />
   );
@@ -909,6 +914,7 @@ export function App() {
         activeTransfersCount={activeOutbound ? 1 : 0}
         usbCount={usbCount}
         deviceName={settings.deviceName}
+        updates={updates}
       />
 
       <main key={activeTab} className="cu-tab-view flex-1 min-w-0 h-full overflow-hidden">
@@ -980,6 +986,7 @@ export function App() {
             trustedDevices={trustedDevices}
             onSaveSettings={handleSaveSettings}
             onRemoveTrusted={handleRemoveTrusted}
+            updates={updates}
             onNotify={notify}
           />
         )}
