@@ -14,7 +14,9 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 qsp-core = { path = "../crates/qsp-core" }
-tauri = { version = "2", features = ["tray-icon", "image-png"] }
+# macos-private-api must stay here (not in a target table): tauri-build only checks this entry
+# against tauri.conf.json, and the feature does nothing on Windows.
+tauri = { version = "2", features = ["macos-private-api", "tray-icon", "image-png"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-notification = "2"
@@ -32,7 +34,6 @@ tauri-plugin-single-instance = "2"
 base64 = "0.22"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-tauri = { version = "2", features = ["macos-private-api"] }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWindow", "NSResponder", "NSAnimation", "NSAnimationContext", "NSPasteboard", "NSPasteboardItem", "NSAttributedString", "NSBitmapImageRep", "NSColor", "NSFont", "NSFontDescriptor", "NSGraphics", "NSGraphicsContext", "NSImageRep", "NSStringDrawing"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes"] }

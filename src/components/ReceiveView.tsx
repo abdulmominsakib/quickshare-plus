@@ -205,7 +205,6 @@ export function ReceiveView({
                     </button>
                   )}
                   <button
-                    data-accept
                     onClick={() => onRespondConsent(req, true, false)}
                     className="cu-btn cu-btn-lg cu-btn-primary"
                   >

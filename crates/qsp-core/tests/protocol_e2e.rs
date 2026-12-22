@@ -130,8 +130,12 @@ fn test_safety_path_traversal_and_over_128_files() {
     let part = temporary_part_path(&root.join("sample.bin"));
     std::fs::write(&part, b"partial").unwrap();
     assert!(part.exists());
+    let part_dir = temporary_part_path(&root.join("Camera"));
+    std::fs::create_dir_all(part_dir.join("sub")).unwrap();
+    let not_ours = root.join(".qsp-mine.part");
+    std::fs::create_dir_all(&not_ours).unwrap();
     cleanup_abandoned_partials(&root);
-    assert!(!part.exists());
+    assert!(!part.exists() && !part_dir.exists() && not_ours.exists());
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -1167,4 +1171,127 @@ async fn test_e2e_anonymous_peer_stays_ecdh_and_untrusted() {
     let _ = timeout(Duration::from_secs(5), peer_task).await;
     receiver.shutdown();
     let _ = std::fs::remove_dir_all(&recv_dir);
+}
+
+fn loopback_target(port: u16) -> RemoteDeviceInfo {
+    RemoteDeviceInfo {
+        id: "loopback".into(),
+        name: "Loopback".into(),
+        device_type: DeviceType::Laptop,
+        addresses: vec![SocketAddr::from(([127, 0, 0, 1], port))],
+        port,
+        qr_paired: false,
+        fingerprint: None,
+    }
+}
+
+async fn start_test_manager(name: &str, dir: PathBuf, vis: VisibilityMode) -> QuickShareManager {
+    QuickShareManager::start(ManagerConfig {
+        device_name: name.into(),
+        download_dir: dir,
+        listen_port: 0,
+        visibility: vis,
+        trusted_fingerprints: HashSet::new(),
+        auto_accept_trusted: false,
+        auto_accept_qr: false,
+    })
+    .await
+    .expect("start manager")
+}
+
+/// A send that never gets past connecting (or is canceled there) must still tell the UI.
+#[tokio::test]
+async fn test_failed_or_canceled_connection_reports_exactly_one_failure() {
+    let dir = temp_dir("connect_fail");
+    let sender = start_test_manager("Tx", dir.clone(), VisibilityMode::Paused).await;
+
+    // Nothing listens on this port.
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    // Accepts connections (kernel backlog) but never answers the handshake.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent_port = silent.local_addr().unwrap().port();
+
+    for (port, cancel) in [(closed, false), (silent_port, true)] {
+        let mut events = sender.subscribe();
+        let tid = sender
+            .send_text_to_device(loopback_target(port), "hi".into(), TextKind::Plain)
+            .await
+            .unwrap();
+        if cancel {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            sender.cancel_outbound(&tid).await.unwrap();
+        }
+        let mut failures = 0;
+        let _ = timeout(Duration::from_secs(3), async {
+            while let Ok(ev) = events.recv().await {
+                if let QspEvent::TransferFailed { transfer_id, direction, .. } = ev {
+                    assert_eq!(transfer_id, tid);
+                    assert_eq!(direction, TransferDirection::Outbound);
+                    failures += 1;
+                }
+            }
+        })
+        .await;
+        assert_eq!(failures, 1, "cancel={cancel}");
+    }
+    sender.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// macOS allows 256 open files per process by default; receiving must not hold one per file.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_receiving_many_files_keeps_few_files_open() {
+    let recv_dir = temp_dir("many_rx");
+    let src = temp_dir("many_tx").join("Trip");
+    std::fs::create_dir_all(src.join("day1")).unwrap();
+    const N: usize = 400;
+    for i in 0..N {
+        // Includes empty files, which only ever get a final chunk.
+        let body = if i % 10 == 0 { String::new() } else { format!("payload-{i}") };
+        std::fs::write(src.join("day1").join(format!("{i}.txt")), body).unwrap();
+    }
+    let receiver = start_test_manager("Rx", recv_dir.clone(), VisibilityMode::Everyone).await;
+    let sender = start_test_manager("Tx", temp_dir("many_dl"), VisibilityMode::Paused).await;
+    let mut events = receiver.subscribe();
+    sender
+        .send_files_to_device(loopback_target(receiver.listen_port()), vec![src.clone()])
+        .await
+        .unwrap();
+
+    let mut most_partials = 0;
+    let completed = timeout(Duration::from_secs(60), async {
+        loop {
+            match events.recv().await {
+                Ok(QspEvent::IncomingRequest { request }) => {
+                    receiver.respond_consent(&request.transfer_id, true).await.unwrap();
+                }
+                Ok(QspEvent::TransferProgress { .. }) => {
+                    let partials = std::fs::read_dir(recv_dir.join("Trip/day1"))
+                        .unwrap()
+                        .flatten()
+                        .filter(|e| e.file_name().to_string_lossy().starts_with(".qsp-"))
+                        .count();
+                    most_partials = most_partials.max(partials);
+                }
+                Ok(QspEvent::TransferCompleted { completed }) => break completed,
+                Ok(QspEvent::TransferFailed { error, .. }) => panic!("rx failed: {error}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("transfer finishes");
+
+    assert_eq!(completed.saved_paths.len(), N);
+    assert!(most_partials < 10, "{most_partials} partial files at once");
+    assert_eq!(std::fs::read(recv_dir.join("Trip/day1/7.txt")).unwrap(), b"payload-7");
+    assert_eq!(std::fs::read(recv_dir.join("Trip/day1/10.txt")).unwrap(), b"");
+    sender.shutdown();
+    receiver.shutdown();
+    let _ = std::fs::remove_dir_all(&recv_dir);
+    let _ = std::fs::remove_dir_all(src.parent().unwrap());
 }

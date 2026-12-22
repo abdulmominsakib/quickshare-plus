@@ -18,7 +18,8 @@ use crate::crypto::{build_ukey2_alert, SecureChannel, Ukey2ServerHandshake};
 use crate::endpoint::EndpointInfo;
 use crate::error::{CancellationReason, QspError, Result};
 use crate::framing::{
-    configure_turbo_socket, read_frame, send_secure, write_frame, SANE_FRAME_LENGTH,
+    buffer_byte_chunk, configure_turbo_socket, read_frame, send_secure, write_frame, PayloadBuffers,
+    SANE_FRAME_LENGTH,
 };
 use crate::proto::offline::{
     connection_response_frame::ResponseStatus,
@@ -43,7 +44,7 @@ use crate::proto::sharing_nearby::{
 };
 use crate::qr::QuickShareQrCode;
 use crate::safety::{
-    commit_no_replace, create_dirs_inside_root, has_enough_disk_space, safe_destination_path,
+    commit_no_replace, create_dirs_inside_root, display_path, has_enough_disk_space, safe_destination_path,
     temporary_part_path,
 };
 use crate::types::{
@@ -73,6 +74,9 @@ struct PendingInboundFile {
     destination: PathBuf,
     temp_path: PathBuf,
     bytes_received: u64,
+    /// The temp file is opened on the first chunk, not up front, so a transfer with hundreds
+    /// of files cannot run into the per-process open file limit (256 on macOS).
+    created: bool,
 }
 
 enum DiskCmd {
@@ -368,7 +372,7 @@ where
     send_bytes_payload(send_encrypted, pke.encode_to_vec(), rand_id()).await?;
 
     // 6. Receive PairedKeyEncryption
-    let mut payload_bufs: HashMap<i64, (i64, Vec<u8>)> = HashMap::new();
+    let mut payload_bufs = PayloadBuffers::new();
     let peer_pke = timeout(
         HANDSHAKE_TIMEOUT,
         recv_next_sharing_frame(
@@ -477,7 +481,13 @@ where
             let pid = fm
                 .payload_id
                 .ok_or(QspError::MissingField("fileMetadata.payloadId"))?;
-            let raw_name = fm.name.as_deref().unwrap_or("Unnamed file");
+            let base_name = fm.name.as_deref().unwrap_or("Unnamed file");
+            // `safe_destination_path` below sanitizes every component of the joined path.
+            let joined_name = match fm.parent_folder.as_deref() {
+                Some(dir) if !dir.is_empty() => format!("{dir}/{base_name}"),
+                _ => base_name.to_string(),
+            };
+            let raw_name = joined_name.as_str();
             if size < 0 || raw_name.len() > 4096 || files_map.contains_key(&pid) {
                 return Err(QspError::Protocol("Malformed file metadata".into()));
             }
@@ -498,7 +508,7 @@ where
                 name: display_name,
                 size: size_u64,
                 mime_type: mime,
-                destination_path: Some(dest.clone()),
+                destination_path: Some(display_path(&dest)),
             };
             files_meta_list.push(meta.clone());
             files_map.insert(
@@ -509,6 +519,7 @@ where
                     destination: dest,
                     temp_path: temp,
                     bytes_received: 0,
+                    created: false,
                 },
             );
             total_bytes = total_bytes
@@ -685,17 +696,8 @@ where
         Ok::<(), QspError>(())
     });
 
-    // Pre-create temp files
-    for f in files_map.values() {
-        disk_tx
-            .send(DiskCmd::Create {
-                payload_id: f.payload_id,
-                temp_path: f.temp_path.clone(),
-                total_size: f.meta.size,
-            })
-            .await
-            .map_err(|_| QspError::Protocol("Disk writer stopped".into()))?;
-    }
+    // Temp files opened so far; whatever is left of them is removed if the transfer fails.
+    let mut created_temps: Vec<PathBuf> = Vec::new();
 
     let start_time = Instant::now();
     let mut last_tick = start_time;
@@ -775,13 +777,11 @@ where
                             if hdr_total < 0 || (hdr_total as usize) > SANE_FRAME_LENGTH {
                                 return Err(QspError::Protocol("Invalid byte payload size".into()));
                             }
-                            let entry = payload_bufs
-                                .entry(pid)
-                                .or_insert_with(|| (hdr_total, Vec::with_capacity(hdr_total as usize)));
-                            if offset < 0 || offset as usize != entry.1.len() {
+                            let have = payload_bufs.get(&pid).map_or(0, |(_, b)| b.len());
+                            if offset < 0 || offset as usize != have {
                                 return Err(QspError::Protocol("Invalid byte chunk offset".into()));
                             }
-                            entry.1.extend_from_slice(&body);
+                            buffer_byte_chunk(&mut payload_bufs, pid, hdr_total, &body)?;
                             if is_last {
                                 let (_, buf) = payload_bufs.remove(&pid).unwrap();
                                 if let Some((text_pid, tmeta)) = &text_meta_info {
@@ -818,6 +818,18 @@ where
                                 return Err(QspError::Protocol("File chunk exceeds total size".into()));
                             }
                             let current_file_name = f.meta.name.clone();
+                            if !f.created {
+                                f.created = true;
+                                created_temps.push(f.temp_path.clone());
+                                disk_tx
+                                    .send(DiskCmd::Create {
+                                        payload_id: f.payload_id,
+                                        temp_path: f.temp_path.clone(),
+                                        total_size: f.meta.size,
+                                    })
+                                    .await
+                                    .map_err(|_| QspError::Protocol("Disk writer stopped".into()))?;
+                            }
                             if !body.is_empty() {
                                 disk_tx
                                     .send(DiskCmd::Write {
@@ -882,7 +894,7 @@ where
                                     .await
                                     .map_err(|_| QspError::Protocol("Disk writer dropped".into()))??;
 
-                                saved_paths.push(final_path);
+                                saved_paths.push(display_path(&final_path));
                                 completed_files += 1;
                                 // Post-commit: the file is safely on disk, so an ack write failure must not fail the receive.
                                 if let Err(e) = send_payload_ack(send_encrypted, header).await {
@@ -905,9 +917,14 @@ where
     if transfer_res.is_err() {
         let _ = disk_tx.send(DiskCmd::AbortAll).await;
         drop(disk_tx);
-        let _ = writer_handle.await;
-        for f in files_map.values() {
-            let _ = std::fs::remove_file(&f.temp_path);
+        let writer_res = writer_handle.await;
+        for temp in &created_temps {
+            let _ = std::fs::remove_file(temp);
+        }
+        // A disk error (full, unwritable…) stops the writer first and only then breaks the
+        // session, so it is the real reason: report it instead of "disk writer stopped".
+        if let Ok(Err(disk_err)) = writer_res {
+            return Err(disk_err);
         }
         return transfer_res;
     }
@@ -1006,7 +1023,7 @@ async fn recv_next_sharing_frame<F, Fut>(
     reader: &mut tokio::net::tcp::OwnedReadHalf,
     rx_channel: &mut SecureChannel,
     send_encrypted: &F,
-    payload_bufs: &mut HashMap<i64, (i64, Vec<u8>)>,
+    payload_bufs: &mut PayloadBuffers,
     expected: SharingFrameType,
 ) -> Result<SharingFrame>
 where
@@ -1058,16 +1075,17 @@ where
                 if hdr_total < 0 || (hdr_total as usize) > SANE_FRAME_LENGTH {
                     return Err(QspError::Protocol("Invalid byte payload size".into()));
                 }
-                let entry = payload_bufs
-                    .entry(pid)
-                    .or_insert_with(|| (hdr_total, Vec::with_capacity(hdr_total as usize)));
                 let offset = chunk.offset.unwrap_or(0);
-                if offset < 0 || offset as usize != entry.1.len() {
+                let have = payload_bufs.get(&pid).map_or(0, |(_, b)| b.len());
+                if offset < 0 || offset as usize != have {
                     return Err(QspError::Protocol("Invalid byte payload offset".into()));
                 }
-                if let Some(body) = chunk.body {
-                    entry.1.extend_from_slice(&body);
-                }
+                buffer_byte_chunk(
+                    payload_bufs,
+                    pid,
+                    hdr_total,
+                    chunk.body.as_deref().unwrap_or_default(),
+                )?;
                 if is_last {
                     let (_, bytes) = payload_bufs.remove(&pid).unwrap();
                     let sf = match SharingFrame::decode(bytes.as_slice()) {

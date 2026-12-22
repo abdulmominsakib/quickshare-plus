@@ -30,6 +30,10 @@ fn default_auto_copy_mode() -> AutoCopyMode {
     AutoCopyMode::TrustedOnly
 }
 
+fn default_resume_visibility() -> VisibilityMode {
+    VisibilityMode::Everyone
+}
+
 fn default_true() -> bool {
     true
 }
@@ -128,6 +132,9 @@ pub struct AppSettings {
     pub device_name: String,
     pub download_dir: PathBuf,
     pub visibility: VisibilityMode,
+    /// Mode that "Resume" returns to after a pause (never `Paused`).
+    #[serde(default = "default_resume_visibility")]
+    pub resume_visibility: VisibilityMode,
     pub auto_accept_trusted: bool,
     pub auto_accept_qr: bool,
     pub notifications_enabled: bool,
@@ -147,6 +154,27 @@ pub struct AppSettings {
     pub show_in_dock: bool,
 }
 
+impl AppSettings {
+    /// Change visibility, remembering the mode to return to when resuming from a pause.
+    pub fn set_visibility(&mut self, next: VisibilityMode) {
+        if next != VisibilityMode::Paused {
+            self.resume_visibility = next;
+        } else if self.visibility != VisibilityMode::Paused {
+            self.resume_visibility = self.visibility;
+        }
+        self.visibility = next;
+    }
+
+    /// Apply a full settings object sent by a window. Visibility and the last text target are
+    /// owned by the backend and change outside that window, so its copy may be stale.
+    pub fn merge_from_ui(&self, mut incoming: AppSettings) -> AppSettings {
+        incoming.visibility = self.visibility;
+        incoming.resume_visibility = self.resume_visibility;
+        incoming.last_text_target_id = self.last_text_target_id.clone();
+        incoming
+    }
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         let def = ManagerConfig::default();
@@ -154,6 +182,7 @@ impl Default for AppSettings {
             device_name: def.device_name,
             download_dir: def.download_dir,
             visibility: def.visibility,
+            resume_visibility: default_resume_visibility(),
             auto_accept_trusted: true,
             auto_accept_qr: true,
             notifications_enabled: true,
@@ -250,6 +279,8 @@ pub struct AppState {
     pub activity: Mutex<Activity>,
     pub tray_notify: tokio::sync::Notify,
     pub suppress_popover_blur: AtomicBool,
+    /// The popover was popped open by an incoming request and the user has not touched it yet.
+    pub popover_passive: AtomicBool,
     /// Epoch millis of the last time the popover was hidden because it lost focus.
     pub last_blur_hide_ms: AtomicU64,
     pub tray_rect: Mutex<Option<TrayRect>>,
@@ -288,6 +319,7 @@ impl AppState {
             activity: Mutex::new(Activity::default()),
             tray_notify: tokio::sync::Notify::new(),
             suppress_popover_blur: AtomicBool::new(false),
+            popover_passive: AtomicBool::new(false),
             last_blur_hide_ms: AtomicU64::new(0),
             tray_rect: Mutex::new(None),
             quick_clip_ids: Mutex::new(HashSet::new()),
@@ -314,8 +346,9 @@ impl AppState {
     }
 
     pub fn save_settings(&self) {
-        let s = self.settings.read_safe().clone();
+        // Snapshot inside the persist lock, or a slower save could write back older settings.
         let _g = self.persist_lock.lock_safe();
+        let s = self.settings.read_safe().clone();
         if let Err(e) = write_json(&self.data_dir.join("settings.json"), &s) {
             tracing::warn!("Failed to save settings: {e}");
         }
@@ -533,6 +566,26 @@ mod tests {
         assert_eq!(parsed.last_text_target_id, None);
         assert!(parsed.sound_enabled);
         assert!(!parsed.show_in_dock);
+    }
+
+    #[test]
+    fn stale_ui_settings_cannot_undo_a_pause() {
+        let mut current = AppSettings::default();
+        current.set_visibility(VisibilityMode::TrustedOnly);
+        let stale_ui_copy = current.clone();
+        current.set_visibility(VisibilityMode::Paused);
+        assert_eq!(current.resume_visibility, VisibilityMode::TrustedOnly);
+
+        // A window that still thinks we're in Trusted Only toggles an unrelated preference.
+        let mut edited = stale_ui_copy;
+        edited.sound_enabled = false;
+        let merged = current.merge_from_ui(edited);
+        assert_eq!(merged.visibility, VisibilityMode::Paused);
+        assert!(!merged.sound_enabled);
+
+        // Pausing twice keeps the mode to resume to.
+        current.set_visibility(VisibilityMode::Paused);
+        assert_eq!(current.resume_visibility, VisibilityMode::TrustedOnly);
     }
 
     #[test]

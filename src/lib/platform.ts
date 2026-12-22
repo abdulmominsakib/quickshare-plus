@@ -63,7 +63,9 @@ export function osDisplayName(p: Platform): string {
 }
 
 export function clipboardShortcutLabel(p: Platform): string {
-  return p === "macos" ? "⌥⌘C" : "Ctrl+Alt+C";
+  if (p === "macos") return "⌥⌘C";
+  // Ctrl+Alt is AltGr on many Windows keyboards, so the app uses Win+Alt there.
+  return p === "windows" ? "Win+Alt+C" : "Ctrl+Alt+C";
 }
 
 export function adbInstallCommand(p: Platform): string {

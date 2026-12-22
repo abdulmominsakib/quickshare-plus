@@ -1,6 +1,5 @@
 {
   "app": {
-    "macOSPrivateApi": false,
     "windows": [
       {
         "label": "popover",
@@ -47,7 +46,7 @@
     ]
   },
   "bundle": {
-    "targets": ["nsis", "msi"],
+    "targets": ["nsis"],
     "shortDescription": "Native Quick Share & Android file transfer for Windows",
     "windows": {
       "allowDowngrades": true,

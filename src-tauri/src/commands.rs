@@ -20,6 +20,11 @@ use crate::state::{
     AppSettings, AppState, AppStateSnapshot, HistoryEntry, MutexExt, RwLockExt, TrayActivityState,
 };
 
+/// Windows reports AltGr as Ctrl+Alt, so a Ctrl+Alt shortcut would fire while typing
+/// characters such as "ć" (AltGr+C) and send the clipboard. Use Win+Alt+C there.
+#[cfg(target_os = "windows")]
+pub const CLIPBOARD_SHORTCUT_STR: &str = "Super+Alt+C";
+#[cfg(not(target_os = "windows"))]
 pub const CLIPBOARD_SHORTCUT_STR: &str = "CommandOrControl+Alt+C";
 
 #[derive(Debug, Clone, Serialize)]
@@ -53,21 +58,21 @@ struct ToastPayload {
     is_error: bool,
 }
 
-pub fn sync_clipboard_shortcut(app: &AppHandle, enabled: bool) {
-    let Ok(shortcut) = CLIPBOARD_SHORTCUT_STR.parse::<Shortcut>() else {
-        tracing::warn!("Failed to parse clipboard shortcut: {CLIPBOARD_SHORTCUT_STR}");
-        return;
-    };
+/// Register or release the global shortcut. The error is a message for the user.
+pub fn sync_clipboard_shortcut(app: &AppHandle, enabled: bool) -> Result<(), String> {
+    let shortcut = CLIPBOARD_SHORTCUT_STR
+        .parse::<Shortcut>()
+        .map_err(|e| format!("Invalid clipboard shortcut: {e}"))?;
     let gs = app.global_shortcut();
-    if enabled {
-        if !gs.is_registered(shortcut) {
-            if let Err(e) = gs.register(shortcut) {
-                tracing::warn!("Could not register global shortcut {CLIPBOARD_SHORTCUT_STR}: {e}");
-            }
-        }
-    } else {
+    if !enabled {
         let _ = gs.unregister(shortcut);
+    } else if !gs.is_registered(shortcut) {
+        if let Err(e) = gs.register(shortcut) {
+            tracing::warn!("Could not register global shortcut {CLIPBOARD_SHORTCUT_STR}: {e}");
+            return Err("The clipboard shortcut couldn't be turned on. Another app may be using it.".into());
+        }
     }
+    Ok(())
 }
 
 pub fn detect_text_kind(text: &str) -> TextKind {
@@ -248,6 +253,9 @@ pub async fn trigger_quick_send_clipboard(
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StagedSelectionInfo {
+    /// The files and folders the user picked. Send these, so folders keep their structure.
+    pub roots: Vec<PathBuf>,
+    /// Every file inside `roots`, for display.
     pub paths: Vec<PathBuf>,
     pub file_count: usize,
     pub total_bytes: u64,
@@ -293,7 +301,7 @@ pub fn show_full_window(app: &AppHandle) {
             .load(Ordering::SeqCst);
         if !suppress_blur {
             if let Some(pop) = app.get_webview_window("popover") {
-                let _ = pop.hide();
+                crate::popover::hide_window(&pop.as_ref().window());
             }
         }
         #[cfg(target_os = "macos")]
@@ -358,7 +366,7 @@ pub fn open_full_window(app: AppHandle) {
 #[tauri::command]
 pub fn hide_popover(app: AppHandle) {
     if let Some(pop) = app.get_webview_window("popover") {
-        let _ = pop.hide();
+        crate::popover::hide_window(&pop.as_ref().window());
     }
 }
 
@@ -381,25 +389,20 @@ pub fn update_settings(
             .set_download_dir(settings.download_dir.clone())
             .map_err(|e| e.to_string())?;
     }
-    if settings.visibility != old.visibility {
-        state
-            .manager
-            .set_visibility(settings.visibility)
-            .map_err(|e| e.to_string())?;
-        state.set_tray_state(if settings.visibility == VisibilityMode::Paused {
-            TrayActivityState::Paused
-        } else {
-            TrayActivityState::Idle
-        });
-    }
     if settings.clipboard_shortcut_enabled != old.clipboard_shortcut_enabled {
-        sync_clipboard_shortcut(&app, settings.clipboard_shortcut_enabled);
+        if let Err(message) = sync_clipboard_shortcut(&app, settings.clipboard_shortcut_enabled) {
+            let _ = app.emit("qsp:toast", ToastPayload { message, is_error: true });
+        }
     }
     #[cfg(target_os = "macos")]
     if settings.show_in_dock != old.show_in_dock {
         sync_dock_policy(&app, settings.show_in_dock);
     }
-    *state.settings.write_safe() = settings.clone();
+    let settings = {
+        let mut current = state.settings.write_safe();
+        *current = current.merge_from_ui(settings);
+        current.clone()
+    };
     state.save_settings();
     state.sync_trust_to_manager();
     state.recompute_tray();
@@ -408,13 +411,25 @@ pub fn update_settings(
 }
 
 #[tauri::command]
-pub fn set_visibility(state: State<'_, AppState>, visibility: VisibilityMode) -> Result<(), String> {
+pub fn set_visibility(app: AppHandle, visibility: VisibilityMode) -> Result<(), String> {
+    apply_visibility(&app, visibility)
+}
+
+/// The one place visibility changes (UI and tray): engine, settings, tray icon and every
+/// window's copy of the settings stay in step.
+pub fn apply_visibility(app: &AppHandle, visibility: VisibilityMode) -> Result<(), String> {
+    let state = app.state::<AppState>();
     state
         .manager
         .set_visibility(visibility)
         .map_err(|e| e.to_string())?;
-    state.settings.write_safe().visibility = visibility;
+    let updated = {
+        let mut s = state.settings.write_safe();
+        s.set_visibility(visibility);
+        s.clone()
+    };
     state.save_settings();
+    let _ = app.emit("qsp:settings-updated", &updated);
     state.recompute_tray();
     state.set_tray_state(if visibility == VisibilityMode::Paused {
         TrayActivityState::Paused
@@ -444,12 +459,14 @@ pub fn refresh_discovery(state: State<'_, AppState>) -> Result<Vec<RemoteDeviceI
 
 #[tauri::command]
 pub async fn inspect_selection(paths: Vec<PathBuf>) -> Result<StagedSelectionInfo, String> {
+    let roots = paths.clone();
     let summary = tokio::task::spawn_blocking(move || expand_selection(&paths))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.user_message())?;
 
     Ok(StagedSelectionInfo {
+        roots,
         paths: summary.files.iter().map(|f| f.path.clone()).collect(),
         file_count: summary.files.len(),
         total_bytes: summary.total_bytes,
@@ -948,7 +965,7 @@ pub async fn usb_pull_files(
         label: "USB Pull…".into(),
     });
     let dl_dir = state.settings.read_safe().download_dir.clone();
-    let res = usb::usb_pull_files(&serial, remote_paths.clone(), &dl_dir)
+    let res = usb::usb_pull_files(&serial, remote_paths, &dl_dir)
         .await
         .map_err(|e| e.user_message());
 
@@ -960,11 +977,11 @@ pub async fn usb_pull_files(
     });
 
     let res = res?;
-    let names: Vec<String> = remote_paths
+    let saved_paths = res.saved_paths.clone();
+    let names: Vec<String> = saved_paths
         .iter()
-        .filter_map(|p| std::path::Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()))
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
         .collect();
-    let saved_paths: Vec<PathBuf> = names.iter().map(|n| dl_dir.join(n)).collect();
     state.push_history(HistoryEntry {
         id: uuid::Uuid::new_v4().to_string(),
         direction: "usb".into(),
@@ -1108,6 +1125,14 @@ mod tests {
             TextKind::Plain
         );
         assert_eq!(detect_text_kind("hello world"), TextKind::Plain);
+    }
+
+    #[test]
+    fn clipboard_shortcuts_parse_and_windows_avoids_altgr() {
+        use tauri_plugin_global_shortcut::{Modifiers, Shortcut};
+        let win: Shortcut = "Super+Alt+C".parse().unwrap();
+        assert!(!win.mods.contains(Modifiers::CONTROL), "Ctrl+Alt is AltGr");
+        assert!(super::CLIPBOARD_SHORTCUT_STR.parse::<Shortcut>().is_ok());
     }
 
     #[test]

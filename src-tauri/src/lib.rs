@@ -20,6 +20,36 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 use crate::state::{AppSettings, AppState, AutoCopyMode, MutexExt, RwLockExt, ShareHandoff};
 
+/// Read and consume a handoff file written by the macOS Share Extension.
+///
+/// Any web page can open a `quickshareplus://` link, so the path is untrusted: only the exact
+/// files the extension creates (`…/QuickSharePlusHandoff/handoff-<uuid>.json`) are touched, and
+/// a file is deleted only once it has parsed as a real handoff payload.
+#[cfg(any(target_os = "macos", test))]
+fn consume_handoff_file(raw: &str) -> Option<ShareHandoff> {
+    const MAX_HANDOFF_BYTES: u64 = 32 * 1024 * 1024;
+    // Resolve symlinks and `..` first so the checks below apply to the real file.
+    let path = std::fs::canonicalize(raw).ok()?;
+    let in_handoff_dir = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .is_some_and(|d| d == "QuickSharePlusHandoff");
+    let is_handoff_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix("handoff-"))
+        .and_then(|n| n.strip_suffix(".json"))
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
+    let meta = std::fs::metadata(&path).ok()?;
+    if !in_handoff_dir || !is_handoff_name || !meta.is_file() || meta.len() > MAX_HANDOFF_BYTES {
+        tracing::warn!("ignoring share link that does not point at a handoff file");
+        return None;
+    }
+    let payload = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+    let _ = std::fs::remove_file(&path);
+    Some(payload)
+}
+
 fn parse_opened_urls(urls: &[tauri::Url]) -> Option<ShareHandoff> {
     let mut files: Vec<String> = Vec::new();
     let mut text_parts: Vec<String> = Vec::new();
@@ -29,21 +59,19 @@ fn parse_opened_urls(urls: &[tauri::Url]) -> Option<ShareHandoff> {
             "quickshareplus" if url.host_str() == Some("share") => {
                 for (k, v) in url.query_pairs() {
                     match k.as_ref() {
+                        // Links never name files directly: only the Share Extension's own
+                        // handoff files are honored, and only macOS has that extension.
+                        #[cfg(any(target_os = "macos", test))]
                         "handoff" => {
-                            let path = std::path::PathBuf::from(v.as_ref());
-                            if let Ok(raw) = std::fs::read_to_string(&path) {
-                                if let Ok(payload) = serde_json::from_str::<ShareHandoff>(&raw) {
-                                    files.extend(payload.files);
-                                    if let Some(t) = payload.text {
-                                        if !t.trim().is_empty() {
-                                            text_parts.push(t);
-                                        }
+                            if let Some(payload) = consume_handoff_file(&v) {
+                                files.extend(payload.files);
+                                if let Some(t) = payload.text {
+                                    if !t.trim().is_empty() {
+                                        text_parts.push(t);
                                     }
                                 }
-                                let _ = std::fs::remove_file(&path);
                             }
                         }
-                        "file" if !v.is_empty() => files.push(v.into_owned()),
                         "text" if !v.trim().is_empty() => text_parts.push(v.into_owned()),
                         _ => {}
                     }
@@ -115,6 +143,34 @@ pub(crate) fn parse_cli_share_args(args: &[String]) -> Option<ShareHandoff> {
     })
 }
 
+/// Launches forwarded by a second instance before `AppState` exists. WebView2 pumps window
+/// messages while the first instance is still creating its windows, so the single-instance
+/// callback can run before `setup`; touching the state then would abort the app.
+#[cfg(not(target_os = "macos"))]
+static EARLY_LAUNCHES: std::sync::Mutex<Vec<Option<ShareHandoff>>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(not(target_os = "macos"))]
+fn handle_second_launch(app: &tauri::AppHandle, argv: &[String]) {
+    let handoff = parse_cli_share_args(argv);
+    if handoff.is_none() && argv.iter().any(|a| a == "--background") {
+        return;
+    }
+    if app.try_state::<AppState>().is_none() {
+        EARLY_LAUNCHES.lock_safe().push(handoff);
+    } else {
+        open_from_launch(app, handoff);
+    }
+}
+
+/// A launch by the user: stage what it shares, or just open the window (`None`).
+#[cfg(not(target_os = "macos"))]
+fn open_from_launch(app: &tauri::AppHandle, handoff: Option<ShareHandoff>) {
+    match handoff {
+        Some(h) => enqueue_share_handoff(app, h),
+        None => commands::show_full_window(app),
+    }
+}
+
 fn enqueue_share_handoff(app: &tauri::AppHandle, handoff: ShareHandoff) {
     {
         let st = app.state::<AppState>();
@@ -175,11 +231,7 @@ pub fn run() {
     let builder = builder.activate_ignoring_other_apps(!launched_in_background);
     #[cfg(not(target_os = "macos"))]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
-        if let Some(handoff) = parse_cli_share_args(&argv) {
-            enqueue_share_handoff(app, handoff);
-        } else {
-            commands::show_full_window(app);
-        }
+        handle_second_launch(app, &argv);
     }));
 
     let result = builder
@@ -257,7 +309,7 @@ pub fn run() {
                         })
                         .build(),
                 )?;
-                commands::sync_clipboard_shortcut(app.handle(), initial_shortcut_enabled);
+                let _ = commands::sync_clipboard_shortcut(app.handle(), initial_shortcut_enabled);
             }
 
             // Forward core events to the frontend and drive history, sounds and tray state.
@@ -270,7 +322,9 @@ pub fn run() {
                 MenuItem::with_id(app, "open_full", "Open Full Window", true, None::<&str>)?;
             #[cfg(target_os = "macos")]
             let send_clip_label = "Send Clipboard to Nearby (⌥⌘C)";
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "windows")]
+            let send_clip_label = "Send Clipboard to Nearby (Win+Alt+C)";
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             let send_clip_label = "Send Clipboard to Nearby (Ctrl+Alt+C)";
             let send_clip_item = MenuItem::with_id(
                 app,
@@ -310,17 +364,17 @@ pub fn run() {
                         });
                     }
                     "toggle_pause" => {
-                        let st = app.state::<AppState>();
-                        let current = st.settings.read_safe().visibility;
-                        let next = if current == VisibilityMode::Paused {
-                            VisibilityMode::Everyone
-                        } else {
-                            VisibilityMode::Paused
+                        let next = {
+                            let st = app.state::<AppState>();
+                            let s = st.settings.read_safe();
+                            if s.visibility == VisibilityMode::Paused {
+                                s.resume_visibility
+                            } else {
+                                VisibilityMode::Paused
+                            }
                         };
-                        if st.manager.set_visibility(next).is_ok() {
-                            st.settings.write_safe().visibility = next;
-                            st.save_settings();
-                            st.recompute_tray();
+                        if let Err(e) = commands::apply_visibility(app, next) {
+                            tracing::warn!("could not change visibility from the tray: {e}");
                         }
                     }
                     "quit" => app.exit(0),
@@ -406,11 +460,19 @@ pub fn run() {
                 }
             }
 
+            #[cfg(not(target_os = "macos"))]
+            {
+                let early = std::mem::take(&mut *EARLY_LAUNCHES.lock_safe());
+                for handoff in early {
+                    open_from_launch(app.handle(), handoff);
+                }
+            }
+
             Ok(())
         })
         .on_window_event(|window, event| match (window.label(), event) {
             ("main", WindowEvent::CloseRequested { api, .. }) => {
-                let _ = window.hide();
+                popover::hide_window(window);
                 api.prevent_close();
                 #[cfg(target_os = "macos")]
                 {
@@ -424,17 +486,30 @@ pub fn run() {
             ("popover", WindowEvent::Focused(false)) => {
                 let st = window.app_handle().state::<AppState>();
                 // Stay open while a file dialog is up or an incoming request awaits an answer.
-                if !st.suppress_popover_blur.load(Ordering::SeqCst) && !st.has_pending_incoming() {
-                    st.last_blur_hide_ms.store(popover::now_ms(), Ordering::SeqCst);
-                    let _ = window.hide();
+                if !st.suppress_popover_blur.load(Ordering::SeqCst) {
+                    if st.has_pending_incoming() {
+                        // Only the request keeps it open now: close it when the request ends.
+                        st.popover_passive.store(true, Ordering::SeqCst);
+                    } else {
+                        st.last_blur_hide_ms.store(popover::now_ms(), Ordering::SeqCst);
+                        popover::hide_window(window);
+                    }
                 }
             }
+            ("popover", WindowEvent::Focused(true)) => {
+                // The user is now working in it: it is no longer a passive pop-up.
+                window
+                    .app_handle()
+                    .state::<AppState>()
+                    .popover_passive
+                    .store(false, Ordering::SeqCst);
+            }
             ("popover", WindowEvent::CloseRequested { api, .. }) => {
-                let _ = window.hide();
+                popover::hide_window(window);
                 api.prevent_close();
             }
             ("notification", WindowEvent::CloseRequested { api, .. }) => {
-                let _ = window.hide();
+                popover::hide_window(window);
                 api.prevent_close();
             }
             _ => {}
@@ -604,5 +679,59 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         assert_eq!(parsed_file.files, vec![tmp.to_string_lossy().into_owned()]);
         assert!(parsed_file.text.is_none());
+    }
+
+    fn handoff_url(path: &std::path::Path) -> tauri::Url {
+        let mut url = tauri::Url::parse("quickshareplus://share").unwrap();
+        url.query_pairs_mut()
+            .append_pair("handoff", &path.to_string_lossy());
+        url
+    }
+
+    #[test]
+    fn share_link_never_touches_files_outside_the_handoff_folder() {
+        use super::parse_opened_urls;
+
+        let root = std::env::temp_dir().join(format!("qsp-link-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("QuickSharePlusHandoff");
+        std::fs::create_dir_all(&dir).unwrap();
+        let valid = r#"{"files":["/a/b.txt"],"text":"hi"}"#;
+        let name = format!("handoff-{}.json", uuid::Uuid::new_v4());
+
+        // Untouched: a user's file, the right name elsewhere, the wrong name in the folder,
+        // and a correctly placed file that is not a handoff payload.
+        let notes = root.join("notes.txt");
+        let elsewhere = root.join(&name);
+        let wrong_name = dir.join("handoff-notes.json");
+        let not_payload = dir.join(format!("handoff-{}.json", uuid::Uuid::new_v4()));
+        std::fs::write(&notes, "keep me").unwrap();
+        std::fs::write(&elsewhere, valid).unwrap();
+        std::fs::write(&wrong_name, valid).unwrap();
+        std::fs::write(&not_payload, "keep me").unwrap();
+        for p in [&notes, &elsewhere, &wrong_name, &not_payload] {
+            assert!(parse_opened_urls(&[handoff_url(p)]).is_none(), "{p:?}");
+            assert!(p.exists(), "{p:?} must not be deleted");
+        }
+
+        // A symlink in the folder must not reach outside it.
+        #[cfg(unix)]
+        {
+            let link = dir.join(format!("handoff-{}.json", uuid::Uuid::new_v4()));
+            std::os::unix::fs::symlink(&notes, &link).unwrap();
+            assert!(parse_opened_urls(&[handoff_url(&link)]).is_none());
+            assert!(notes.exists());
+        }
+
+        let real = dir.join(&name);
+        std::fs::write(&real, valid).unwrap();
+        let parsed = parse_opened_urls(&[handoff_url(&real)]).expect("real handoff parses");
+        assert_eq!(parsed.files, vec!["/a/b.txt".to_string()]);
+        assert_eq!(parsed.text.as_deref(), Some("hi"));
+        assert!(!real.exists(), "consumed handoff is removed");
+
+        // Links may not name files directly.
+        let direct = tauri::Url::parse("quickshareplus://share?file=/etc/hosts").unwrap();
+        assert!(parse_opened_urls(&[direct]).is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

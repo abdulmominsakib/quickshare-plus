@@ -444,7 +444,7 @@ pub fn hide_banner(app: &AppHandle) {
                     let _ = hide_handle.run_on_main_thread(move || {
                         if inner.state::<AppState>().banner_gen.load(Ordering::SeqCst) == gen {
                             if let Some(w) = inner.get_webview_window(BANNER_WINDOW_LABEL) {
-                                let _ = w.hide();
+                                crate::popover::hide_window(&w.as_ref().window());
                             }
                         }
                     });
@@ -454,7 +454,7 @@ pub fn hide_banner(app: &AppHandle) {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = gen;
-            let _ = win.hide();
+            crate::popover::hide_window(&win.as_ref().window());
         }
     });
 }

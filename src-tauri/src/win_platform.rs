@@ -34,7 +34,7 @@ use windows_sys::Win32::System::Memory::{
 use windows_sys::Win32::System::Ole::{CF_DIB, CF_HDROP};
 use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows_sys::Win32::UI::Shell::DROPFILES;
-use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE};
+use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE};
 
 fn to_wide_null(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
@@ -86,6 +86,8 @@ pub fn apply_window_backdrop(win: &WebviewWindow, is_main: bool) {
 }
 
 /// Reveal a window without stealing keyboard focus or activating the app.
+/// This bypasses tao, which keeps believing the window is hidden: hide it again with
+/// `popover::hide_window`, because a plain `hide()` would be skipped as "no change".
 pub fn show_window_no_activate(win: &WebviewWindow) {
     if let Ok(hwnd) = win.hwnd() {
         unsafe {
@@ -93,6 +95,15 @@ pub fn show_window_no_activate(win: &WebviewWindow) {
         }
     } else {
         let _ = win.show();
+    }
+}
+
+/// Hide a window even when it was revealed behind tao's back by `show_window_no_activate`.
+pub fn force_hide(win: &tauri::Window) {
+    if let Ok(hwnd) = win.hwnd() {
+        unsafe {
+            ShowWindow(hwnd.0 as HWND, SW_HIDE);
+        }
     }
 }
 

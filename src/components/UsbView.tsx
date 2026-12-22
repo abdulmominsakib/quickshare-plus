@@ -44,6 +44,11 @@ export function UsbView({ platform, onScanUpdate, onNotify, onRefreshHistory }: 
   const [busyTransfer, setBusyTransfer] = useState<string | null>(null);
   const [newFolderPrompt, setNewFolderPrompt] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+
+  // A confirmation only ever applies to the selection it was shown for.
+  useEffect(() => setConfirmDelete(false), [selectedPaths, currentPath, selectedSerial]);
 
   const activeDevice = devices.find((d) => d.serial === selectedSerial) ?? devices[0] ?? null;
 
@@ -164,16 +169,22 @@ export function UsbView({ platform, onScanUpdate, onNotify, onRefreshHistory }: 
   };
 
   const handleDelete = async () => {
-    if (!activeDevice || selectedPaths.size === 0) return;
+    if (!activeDevice || selectedPaths.size === 0 || deleting) return;
+    setConfirmDelete(false);
+    setDeleting(true);
     try {
       await api.usbDelete(activeDevice.serial, Array.from(selectedPaths));
       onNotify(`Deleted ${selectedPaths.size} item(s)`);
-      await loadDir(activeDevice.serial, currentPath);
     } catch (err) {
       onNotify(String(err), true);
+    } finally {
+      setDeleting(false);
     }
+    // Also after a failure: some items may already be gone.
+    await loadDir(activeDevice.serial, currentPath);
   };
 
+  const selectedFolderCount = entries.filter((e) => e.isDir && selectedPaths.has(e.path)).length;
   const breadcrumbs = currentPath.split("/").filter(Boolean);
 
   return (
@@ -299,7 +310,7 @@ export function UsbView({ platform, onScanUpdate, onNotify, onRefreshHistory }: 
               <p className="text-[12.5px] text-[var(--text-secondary)] max-w-md mt-1.5">
                 {activeDevice.state === "unauthorized"
                   ? "Check your phone screen and tap 'Allow USB debugging', then click Scan USB."
-                  : "QuickShare+ detected your Android device over USB. Enable Developer Options → USB Debugging on your phone (and install android-platform-tools if needed) to browse and transfer at full USB speed."}
+                  : `QuickShare+ detected your Android device over USB. Enable Developer Options → USB Debugging on your phone${adbAvailable ? "" : ` and install ADB on this ${deviceNoun(platform)} (${adbInstallCommand(platform)})`} to browse and transfer at full USB speed.`}
               </p>
             </div>
           ) : (
@@ -346,8 +357,8 @@ export function UsbView({ platform, onScanUpdate, onNotify, onRefreshHistory }: 
                       <FolderPlus className="w-4 h-4" />
                     </button>
                     <button
-                      onClick={handleDelete}
-                      disabled={selectedPaths.size === 0}
+                      onClick={() => setConfirmDelete(true)}
+                      disabled={selectedPaths.size === 0 || Boolean(busyTransfer) || deleting}
                       className="p-1.5 rounded-lg bg-[var(--bg-subtle)] hover:bg-[var(--red)]/15 disabled:opacity-30 text-[var(--text-secondary)] hover:text-[var(--red)] cursor-pointer"
                       title="Delete selected"
                     >
@@ -378,6 +389,36 @@ export function UsbView({ platform, onScanUpdate, onNotify, onRefreshHistory }: 
                     <span className="text-[var(--accent)] font-medium">{busyTransfer}</span>
                   )}
                 </div>
+
+                {confirmDelete && selectedPaths.size > 0 && (
+                  <div
+                    role="alertdialog"
+                    aria-label="Confirm delete"
+                    className="px-4 py-2 border-b border-[var(--border-hairline)] flex items-center justify-between gap-3 bg-[var(--red)]/10 text-[12.5px]"
+                  >
+                    <span className="text-[var(--text-primary)]">
+                      Delete {selectedPaths.size} item{selectedPaths.size === 1 ? "" : "s"} from the
+                      phone{selectedFolderCount > 0 ? ", including everything inside the selected folders" : ""}?
+                      This can&apos;t be undone.
+                    </span>
+                    <span className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDelete(false)}
+                        className="px-3 py-1 rounded-lg bg-[var(--bg-surface-elevated)] text-[var(--text-primary)] text-[12px] font-medium cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDelete}
+                        className="px-3 py-1 rounded-lg bg-[var(--red)] text-white text-[12px] font-medium cursor-pointer"
+                      >
+                        Delete
+                      </button>
+                    </span>
+                  </div>
+                )}
 
                 {newFolderPrompt && (
                   <form

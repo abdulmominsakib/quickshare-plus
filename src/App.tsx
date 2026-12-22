@@ -57,7 +57,7 @@ interface ToastItem {
 }
 
 function isCancelMessage(msg: string): boolean {
-  return /cancel/i.test(msg);
+  return /cancel|declin|reject/i.test(msg);
 }
 
 type PreviewMenuBarMode = "idle" | "scanning" | "transferring" | "incoming";
@@ -126,6 +126,9 @@ export function App() {
 
   // Latest-value refs so async handlers never act on stale snapshots.
   const settingsRef = useRef(settings);
+  const pendingSavesRef = useRef(0);
+  const pendingPatchRef = useRef<Partial<AppSettings>>({});
+  const lastSavedRef = useRef<AppSettings | null>(null);
   const stagedRef = useRef<StagedSelectionInfo | null>(null);
   stagedRef.current = stagedSelection;
   const activeOutboundRef = useRef<{ transferId: string } | null>(null);
@@ -365,6 +368,7 @@ export function App() {
           break;
         case "status_changed":
           setListenPort(ev.listen_port);
+          settingsRef.current = { ...settingsRef.current, visibility: ev.visibility };
           setSettings((prev) => ({ ...prev, visibility: ev.visibility }));
           break;
       }
@@ -389,8 +393,11 @@ export function App() {
     };
     reg(
       listenSettingsUpdated((next) => {
-        settingsRef.current = next;
-        setSettings(next);
+        // The backend's copy wins, except for edits made here that are still being saved.
+        lastSavedRef.current = next;
+        const merged = { ...next, ...pendingPatchRef.current };
+        settingsRef.current = merged;
+        setSettings(merged);
       })
     );
     reg(
@@ -441,17 +448,30 @@ export function App() {
     };
   }, [notify]);
 
+  const stageChainRef = useRef<Promise<void>>(Promise.resolve());
   const stagePaths = useCallback(
     async (newPaths: string[]) => {
       if (newPaths.length === 0) return;
-      try {
-        const merged = Array.from(new Set([...(stagedRef.current?.paths ?? []), ...newPaths]));
-        const info = await api.inspectSelection(merged);
-        setStagedSelection(info);
-        setActiveTab("send");
-      } catch (err) {
-        notify(String(err), true);
-      }
+      // One at a time: overlapping drops would each merge into the same old selection and the
+      // last one to finish would discard the others.
+      stageChainRef.current = stageChainRef.current.then(async () => {
+        try {
+          const before = stagedRef.current;
+          let info = await api.inspectSelection(
+            Array.from(new Set([...(before?.roots ?? []), ...newPaths]))
+          );
+          if (before && stagedRef.current === null) {
+            // Cleared (or sent) while we were reading: keep only what was just added.
+            info = await api.inspectSelection(newPaths);
+          }
+          stagedRef.current = info;
+          setStagedSelection(info);
+          setActiveTab("send");
+        } catch (err) {
+          notify(String(err), true);
+        }
+      });
+      return stageChainRef.current;
     },
     [notify]
   );
@@ -466,11 +486,12 @@ export function App() {
 
     const applyHandoff = (payload: { files: string[]; text: string | null } | null) => {
       if (!payload || disposed) return;
-      if (payload.files.length > 0) {
-        void stagePathsRef.current(payload.files);
-      } else if (payload.text) {
+      if (payload.text) {
         setPrefillText({ text: payload.text, nonce: Date.now() });
         setActiveTab("send");
+      }
+      if (payload.files.length > 0) {
+        void stagePathsRef.current(payload.files);
       }
     };
 
@@ -485,8 +506,13 @@ export function App() {
     listenShareHandoff(() => {
       drainPending();
     }).then((fn) => {
-      if (disposed) fn();
-      else unlisten = fn;
+      if (disposed) {
+        fn();
+        return;
+      }
+      unlisten = fn;
+      // Pick up a share that arrived before the listener was ready.
+      drainPending();
     });
 
     return () => {
@@ -514,6 +540,8 @@ export function App() {
   const handleChangeVisibility = async (mode: VisibilityMode) => {
     try {
       await api.setVisibility(mode);
+      // The backend also broadcasts the full settings; this covers the browser preview.
+      settingsRef.current = { ...settingsRef.current, visibility: mode };
       setSettings((prev) => ({ ...prev, visibility: mode }));
     } catch (err) {
       notify(String(err), true);
@@ -523,8 +551,6 @@ export function App() {
   // Saves are patch-based and serialized so quick successive changes never
   // overwrite each other with a stale snapshot.
   const saveChainRef = useRef<Promise<void>>(Promise.resolve());
-  const pendingSavesRef = useRef(0);
-  const lastSavedRef = useRef<AppSettings | null>(null);
   const handleSaveSettings = async (next: AppSettings) => {
     const base = settings; // snapshot the caller built `next` from
     const patch: Partial<AppSettings> = {};
@@ -535,6 +561,7 @@ export function App() {
     }
     if (Object.keys(patch).length === 0) return;
     if (!lastSavedRef.current) lastSavedRef.current = settingsRef.current;
+    pendingPatchRef.current = { ...pendingPatchRef.current, ...patch };
     const optimistic = { ...settingsRef.current, ...patch };
     settingsRef.current = optimistic;
     setSettings(optimistic);
@@ -555,6 +582,7 @@ export function App() {
         }
       } finally {
         pendingSavesRef.current -= 1;
+        if (pendingSavesRef.current === 0) pendingPatchRef.current = {};
       }
     });
     return saveChainRef.current;
@@ -600,10 +628,10 @@ export function App() {
   };
 
   const handleSendFiles = async (deviceId: string) => {
-    if (!stagedSelection || stagedSelection.paths.length === 0) return;
+    if (!stagedSelection || stagedSelection.roots.length === 0) return;
     const dev = devices.find((d) => d.id === deviceId);
     try {
-      const tid = await api.startSendFiles(deviceId, stagedSelection.paths);
+      const tid = await api.startSendFiles(deviceId, stagedSelection.roots);
       if (finishedIdsRef.current.has(tid)) return;
       setActiveOutbound((prev) =>
         prev && prev.transferId === tid

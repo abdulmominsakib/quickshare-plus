@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,12 +14,12 @@ use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
 use tokio::time::{interval, timeout};
 use tracing::{debug, warn};
 
-use crate::crypto::{SecureChannel, Ukey2ClientHandshake};
+use crate::crypto::{DerivedKeys, SecureChannel, Ukey2ClientHandshake};
 use crate::endpoint::EndpointInfo;
 use crate::error::{CancellationReason, QspError, Result};
 use crate::framing::{
     configure_turbo_socket, read_frame, send_secure, write_frame, FILE_CHUNK_SIZE,
-    SANE_FRAME_LENGTH,
+    buffer_byte_chunk, PayloadBuffers, SANE_FRAME_LENGTH,
 };
 use crate::inbound::{
     build_ack_safe_disconnect, build_keepalive_frame, rand_id, send_bytes_payload,
@@ -88,6 +88,7 @@ enum FileChunkMsg {
     Data {
         payload_id: i64,
         file_name: String,
+        parent_folder: Option<String>,
         total_size: i64,
         offset: i64,
         index: i32,
@@ -95,6 +96,15 @@ enum FileChunkMsg {
         is_last: bool,
     },
     Error(QspError),
+}
+
+/// Quick Share carries folder structure in `parent_folder` and keeps `name` a plain file name,
+/// so a receiver without folder support still saves the file under a sensible name.
+fn split_parent_folder(relative: &str) -> (Option<String>, String) {
+    match relative.rsplit_once('/') {
+        Some((dir, name)) if !dir.is_empty() => (Some(dir.to_string()), name.to_string()),
+        _ => (None, relative.to_string()),
+    }
 }
 
 pub async fn connect_any(addresses: &[SocketAddr]) -> Result<TcpStream> {
@@ -125,15 +135,54 @@ pub async fn run_outbound_session(
     payload: OutboundPayload,
     qr_sender: Option<Arc<QuickShareQrSender>>,
     event_tx: broadcast::Sender<QspEvent>,
-    mut cancel_rx: oneshot::Receiver<()>,
+    cancel_rx: oneshot::Receiver<()>,
 ) -> Result<()> {
+    let res = run_outbound_session_inner(
+        &transfer_id,
+        local_device_name,
+        local_endpoint_id,
+        target_device,
+        payload,
+        qr_sender,
+        &event_tx,
+        cancel_rx,
+    )
+    .await;
+
+    // The single place a failed send is reported, whichever step it failed at. Without it the
+    // UI would stay on "Connecting…" when the device cannot be reached.
+    if let Err(ref e) = res {
+        warn!("Outbound transfer {transfer_id} failed: {}", e.technical());
+        let _ = event_tx.send(QspEvent::TransferFailed {
+            transfer_id,
+            direction: TransferDirection::Outbound,
+            error: e.user_message(),
+        });
+    }
+    res
+}
+
+type HandshakeOutput = (
+    tokio::net::tcp::OwnedReadHalf,
+    Arc<Mutex<tokio::net::tcp::OwnedWriteHalf>>,
+    DerivedKeys,
+);
+
+/// Connect, run UKEY2 and exchange ConnectionResponse frames (steps 1-3).
+async fn connect_and_handshake(
+    transfer_id: &str,
+    local_device_name: &str,
+    local_endpoint_id: String,
+    target_device: &RemoteDeviceInfo,
+    event_tx: &broadcast::Sender<QspEvent>,
+) -> Result<HandshakeOutput> {
     let stream = connect_any(&target_device.addresses).await?;
     configure_turbo_socket(&stream);
     let (mut reader, writer_raw) = stream.into_split();
     let writer = Arc::new(Mutex::new(writer_raw));
 
     // 1. Send ConnectionRequest
-    let ep_info = EndpointInfo::new(&local_device_name, DeviceType::Laptop, None);
+    let ep_info = EndpointInfo::new(local_device_name, DeviceType::Laptop, None);
     let conn_req = OfflineFrame {
         version: Some(OfflineVersion::V1 as i32),
         v1: Some(V1Frame {
@@ -194,7 +243,7 @@ pub async fn run_outbound_session(
     }
 
     let _ = event_tx.send(QspEvent::OutboundConnected {
-        transfer_id: transfer_id.clone(),
+        transfer_id: transfer_id.to_string(),
         pin_code: keys.pin_code.clone(),
         peer_fingerprint: keys.peer_fingerprint.clone(),
     });
@@ -230,6 +279,32 @@ pub async fn run_outbound_session(
         warn!("Peer rejected the connection (ConnectionResponse != Accept)");
         return Err(QspError::Canceled(CancellationReason::UserRejected));
     }
+    Ok((reader, writer, keys))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_outbound_session_inner(
+    transfer_id: &str,
+    local_device_name: String,
+    local_endpoint_id: String,
+    target_device: RemoteDeviceInfo,
+    payload: OutboundPayload,
+    qr_sender: Option<Arc<QuickShareQrSender>>,
+    event_tx: &broadcast::Sender<QspEvent>,
+    mut cancel_rx: oneshot::Receiver<()>,
+) -> Result<()> {
+    let (mut reader, writer, keys) = tokio::select! {
+        res = connect_and_handshake(
+            transfer_id,
+            &local_device_name,
+            local_endpoint_id,
+            &target_device,
+            event_tx,
+        ) => res?,
+        _ = &mut cancel_rx => {
+            return Err(QspError::Canceled(CancellationReason::UserCanceled));
+        }
+    };
 
     // Encrypted channel active
     let mut rx_channel = SecureChannel::new(&keys);
@@ -270,7 +345,7 @@ pub async fn run_outbound_session(
     let ack_writer = Arc::clone(&writer);
     let ack_tx = Arc::clone(&tx_channel);
     let reader_task = tokio::spawn(async move {
-        let mut payload_bufs: HashMap<i64, (i64, Vec<u8>)> = HashMap::new();
+        let mut payload_bufs = PayloadBuffers::new();
         loop {
             let raw = match read_frame(&mut reader).await {
                 Ok(r) => r,
@@ -378,11 +453,14 @@ pub async fn run_outbound_session(
                     if hdr_total < 0 || (hdr_total as usize) > SANE_FRAME_LENGTH {
                         continue;
                     }
-                    let entry = payload_bufs
-                        .entry(pid)
-                        .or_insert_with(|| (hdr_total, Vec::with_capacity(hdr_total as usize)));
-                    if let Some(body) = chunk.body {
-                        entry.1.extend_from_slice(&body);
+                    if let Err(e) = buffer_byte_chunk(
+                        &mut payload_bufs,
+                        pid,
+                        hdr_total,
+                        chunk.body.as_deref().unwrap_or_default(),
+                    ) {
+                        let _ = rx_ev_tx.send(OutboundReadEvent::Error(e)).await;
+                        break;
                     }
                     let is_last = (chunk.flags.unwrap_or(0) & (ChunkFlags::LastChunk as i32)) != 0;
                     if is_last {
@@ -402,7 +480,7 @@ pub async fn run_outbound_session(
     });
 
     let res = run_outbound_transfer_body(
-        &transfer_id,
+        transfer_id,
         &target_device,
         &payload,
         qr_sender,
@@ -411,7 +489,7 @@ pub async fn run_outbound_session(
         &send_encrypted,
         &mut rx_ev_rx,
         &mut cancel_rx,
-        &event_tx,
+        event_tx,
     )
     .await;
 
@@ -422,15 +500,6 @@ pub async fn run_outbound_session(
         let _ = w.shutdown().await;
     }
     reader_task.abort();
-
-    if let Err(ref e) = res {
-        warn!("Outbound transfer {transfer_id} failed: {}", e.technical());
-        let _ = event_tx.send(QspEvent::TransferFailed {
-            transfer_id,
-            direction: TransferDirection::Outbound,
-            error: e.user_message(),
-        });
-    }
     res
 }
 
@@ -550,14 +619,15 @@ where
                 scheduled_files.push((pid, f.clone()));
                 total_bytes = total_bytes.saturating_add(f.size);
                 let ftype = classify_file_type(&f.mime_type, &f.path);
+                let (parent_folder, name) = split_parent_folder(&f.display_name);
                 metas.push(ProtoFileMetadata {
-                    name: Some(f.display_name.clone()),
+                    name: Some(name),
                     r#type: Some(ftype as i32),
                     payload_id: Some(pid),
                     size: Some(f.size as i64),
                     mime_type: Some(f.mime_type.clone()),
                     id: Some((idx + 1) as i64),
-                    parent_folder: None,
+                    parent_folder,
                     attachment_hash: None,
                     is_sensitive_content: Some(false),
                 });
@@ -700,6 +770,7 @@ where
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| staged.display_name.clone());
                     let file_name = sanitize_outbound_name(&short_name);
+                    let (parent_folder, _) = split_parent_folder(&staged.display_name);
                     let total_size = staged.size as i64;
                     let mut file = match File::open(&staged.path).await {
                         Ok(f) => f,
@@ -719,6 +790,7 @@ where
                                     .send(FileChunkMsg::Data {
                                         payload_id: pid,
                                         file_name,
+                                        parent_folder,
                                         total_size,
                                         offset,
                                         index,
@@ -738,6 +810,7 @@ where
                                     .send(FileChunkMsg::Data {
                                         payload_id: pid,
                                         file_name: file_name.clone(),
+                                        parent_folder: parent_folder.clone(),
                                         total_size,
                                         offset,
                                         index,
@@ -813,6 +886,7 @@ where
                             Some(FileChunkMsg::Data {
                                 payload_id,
                                 file_name,
+                                parent_folder,
                                 total_size,
                                 offset,
                                 index,
@@ -832,6 +906,7 @@ where
                                                 total_size: Some(total_size),
                                                 is_sensitive: Some(false),
                                                 file_name: Some(file_name.clone()),
+                                                parent_folder,
                                                 ..Default::default()
                                             }),
                                             payload_chunk: Some(PayloadChunk {

@@ -188,6 +188,15 @@ fn ns_window(pop: &tauri::WebviewWindow) -> Option<&objc2_app_kit::NSWindow> {
     unsafe { (ptr as *const objc2_app_kit::NSWindow).as_ref() }
 }
 
+/// Hide any app window. Every hide goes through here: on Windows, windows revealed without
+/// activation are still "hidden" to tao, so its own `hide()` alone would do nothing.
+/// Call on the main thread.
+pub fn hide_window(win: &tauri::Window) {
+    let _ = win.hide();
+    #[cfg(target_os = "windows")]
+    crate::win_platform::force_hide(win);
+}
+
 /// Position, show and focus the popover.
 pub fn show_popover(app: &AppHandle) {
     let handle = app.clone();
@@ -196,6 +205,9 @@ pub fn show_popover(app: &AppHandle) {
         let Some(pop) = app.get_webview_window("popover") else {
             return;
         };
+        app.state::<AppState>()
+            .popover_passive
+            .store(false, Ordering::SeqCst);
         position_popover(app, &pop);
         prepare_reveal(app, &pop);
         #[cfg(target_os = "macos")]
@@ -229,6 +241,9 @@ pub fn show_popover_passive(app: &AppHandle) {
         if pop.is_visible().unwrap_or(false) {
             return;
         }
+        app.state::<AppState>()
+            .popover_passive
+            .store(true, Ordering::SeqCst);
         prepare_reveal(app, &pop);
         #[cfg(target_os = "windows")]
         crate::win_platform::show_window_no_activate(&pop);
@@ -251,9 +266,11 @@ pub fn toggle_popover(app: &AppHandle) {
     if pop.is_visible().unwrap_or(false) {
         if st.has_pending_incoming() {
             // Pinned while a request is pending: never close it from the tray.
+            // `show()` first: tao ignores focus requests for windows it thinks are hidden.
+            let _ = pop.show();
             let _ = pop.set_focus();
         } else {
-            let _ = pop.hide();
+            hide_window(&pop.as_ref().window());
         }
         return;
     }

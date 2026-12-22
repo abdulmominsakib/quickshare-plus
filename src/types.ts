@@ -124,6 +124,8 @@ export interface AppSettings {
   deviceName: string;
   downloadDir: string;
   visibility: VisibilityMode;
+  /** Mode "Resume" returns to after a pause; maintained by the backend. */
+  resumeVisibility?: VisibilityMode;
   autoAcceptTrusted: boolean;
   autoAcceptQr: boolean;
   notificationsEnabled: boolean;
@@ -155,6 +157,9 @@ export interface AppStateSnapshot {
 }
 
 export interface StagedSelectionInfo {
+  /** What the user picked (files and folders). Send these so folders keep their structure. */
+  roots: string[];
+  /** Every file inside `roots`, for display. */
   paths: string[];
   fileCount: number;
   totalBytes: number;
@@ -225,6 +230,7 @@ export interface UsbTransferResult {
   totalBytes: number;
   durationMs: number;
   averageBps: number;
+  savedPaths: string[];
 }
 
 export type QspEvent =

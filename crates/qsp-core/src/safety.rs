@@ -288,6 +288,12 @@ pub fn temporary_part_path(destination: &Path) -> PathBuf {
     parent.join(format!("{PARTIAL_PREFIX}{}.{PARTIAL_EXTENSION}", Uuid::new_v4()))
 }
 
+/// A path as users and other apps expect it: on Windows, canonicalized paths carry a `\\?\`
+/// prefix that Explorer, the clipboard and the shell do not accept.
+pub fn display_path(p: &Path) -> PathBuf {
+    normalize_for_prefix(p)
+}
+
 fn normalize_for_prefix(p: &Path) -> PathBuf {
     #[cfg(windows)]
     {
@@ -395,11 +401,25 @@ pub fn cleanup_abandoned_partials(download_root: &Path) {
     if !download_root.exists() {
         return;
     }
-    for entry in WalkDir::new(download_root).follow_links(false).into_iter().flatten() {
+    let mut walk = WalkDir::new(download_root).follow_links(false).into_iter();
+    while let Some(entry) = walk.next() {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name().to_string_lossy();
+        if entry.file_type().is_dir() {
+            // An interrupted USB folder pull. Only the exact names we generate are removed.
+            let ours = name
+                .strip_prefix(PARTIAL_PREFIX)
+                .and_then(|n| n.strip_suffix(".part"))
+                .is_some_and(|id| Uuid::parse_str(id).is_ok());
+            if ours && entry.depth() > 0 {
+                let _ = std::fs::remove_dir_all(entry.path());
+                walk.skip_current_dir();
+            }
+            continue;
+        }
         if !entry.file_type().is_file() {
             continue;
         }
-        let name = entry.file_name().to_string_lossy();
         if name.starts_with(PARTIAL_PREFIX) && name.ends_with(PARTIAL_EXTENSION) {
             let _ = std::fs::remove_file(entry.path());
         }

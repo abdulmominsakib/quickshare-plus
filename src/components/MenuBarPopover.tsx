@@ -724,7 +724,7 @@ export function MenuBarPopover({
               {/* Control-Center style receive toggle */}
               <div className="cu-group p-3.5 flex flex-col items-center text-center">
                 <button
-                  onClick={() => onChangeVisibility(isListening ? "paused" : "everyone")}
+                  onClick={() => onChangeVisibility(isListening ? "paused" : settings.resumeVisibility ?? "everyone")}
                   className="relative w-[72px] h-[72px] flex items-center justify-center mb-2.5 rounded-full"
                   title={isListening ? "Click to pause receiving" : "Click to enable receiving"}
                 >
@@ -826,7 +826,6 @@ export function MenuBarPopover({
                       </button>
                     )}
                     <button
-                      data-accept
                       onClick={() => onRespondConsent(req, true, false)}
                       className="cu-btn cu-btn-lg cu-btn-primary"
                     >

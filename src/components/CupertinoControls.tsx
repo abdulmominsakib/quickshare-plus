@@ -225,7 +225,8 @@ export function DirectionArrows({
 
 /**
  * Wraps an incoming-request card: springs in on mount, and on a matching
- * `qsp:attention` bounces and focuses the Accept button.
+ * `qsp:attention` bounces. It never takes keyboard focus: with Accept focused, a Space or
+ * Enter meant for something else would accept the transfer.
  */
 export function AttentionCard({
   transferId,
@@ -257,10 +258,7 @@ export function AttentionCard({
         { duration: 650, easing: "cubic-bezier(0.32, 0.72, 0, 1)" }
       );
     }
-    const raf = requestAnimationFrame(() => {
-      el.querySelector<HTMLButtonElement>("[data-accept]")?.focus({ preventScroll: false });
-    });
-    return () => cancelAnimationFrame(raf);
+    el.scrollIntoView({ block: "nearest" });
   }, [nonce]);
   return (
     <div ref={ref} className={`cu-card-in ${className}`}>

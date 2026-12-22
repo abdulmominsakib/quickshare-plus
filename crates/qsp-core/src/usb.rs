@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -5,6 +6,7 @@ use std::time::{Duration, Instant};
 use tokio::process::Command;
 
 use crate::error::{QspError, Result};
+use crate::safety::{commit_no_replace, safe_destination_path, temporary_part_path};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,6 +46,9 @@ pub struct UsbTransferResult {
     pub total_bytes: u64,
     pub duration_ms: u64,
     pub average_bps: u64,
+    /// Where pulled items ended up (empty for pushes). Names can differ from the phone's.
+    #[serde(default)]
+    pub saved_paths: Vec<PathBuf>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -156,6 +161,8 @@ pub fn find_adb_binary() -> Option<PathBuf> {
 
 const ADB_TIMEOUT: Duration = Duration::from_secs(8);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Large folders take a while to delete.
+const DELETE_TIMEOUT: Duration = Duration::from_secs(60 * 5);
 const PULL_PUSH_TIMEOUT: Duration = Duration::from_secs(60 * 30);
 
 /// Run a command with a hard timeout; the child is killed if it is dropped on timeout.
@@ -553,6 +560,53 @@ fn parse_ls_line(parent: &str, line: &str) -> Option<UsbEntry> {
     })
 }
 
+/// Move a finished pull (file or folder) from `temp` to a free name in `local_dir`.
+/// Never replaces something the user already has. Returns the final path and its size.
+fn finalize_pull(temp: &Path, remote_path: &str, local_dir: &Path) -> std::io::Result<(PathBuf, u64)> {
+    let base = remote_path
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("item")
+        // Legal in Android names, but a separator to `safe_destination_path`.
+        .replace('\\', "_");
+    let size = walkdir::WalkDir::new(temp)
+        .into_iter()
+        .flatten()
+        .filter(|e| e.file_type().is_file())
+        .filter_map(|e| e.metadata().ok())
+        .map(|m| m.len())
+        .sum();
+    let dest = safe_destination_path(&base, local_dir, &HashSet::new());
+    commit_no_replace(temp, &dest, local_dir).map(|p| (p, size))
+}
+
+/// After a failed pull: keep what already arrived of a folder (one unreadable file must not
+/// cost the rest) under a name that says so, drop half-written files, and return the error.
+fn keep_incomplete_folder(temp: &Path, remote_path: &str, local_dir: &Path, err: QspError) -> QspError {
+    if !temp.is_dir() {
+        let _ = std::fs::remove_file(temp);
+        return err;
+    }
+    let named = format!("{} (incomplete)", remote_path.trim_end_matches('/'));
+    match finalize_pull(temp, &named, local_dir) {
+        Ok((path, size)) if size > 0 => QspError::Usb(format!(
+            "{} The files copied so far are in “{}”.",
+            err.user_message(),
+            path.file_name().unwrap_or_default().to_string_lossy()
+        )),
+        Ok((path, _)) => {
+            let _ = std::fs::remove_dir_all(path);
+            err
+        }
+        Err(_) => {
+            let _ = std::fs::remove_dir_all(temp);
+            err
+        }
+    }
+}
+
 pub async fn usb_pull_files(
     serial: &str,
     remote_paths: Vec<String>,
@@ -562,40 +616,53 @@ pub async fn usb_pull_files(
     std::fs::create_dir_all(local_dir)?;
     let start = Instant::now();
     let mut total_bytes = 0u64;
-    let mut count = 0usize;
+    let mut saved_paths: Vec<PathBuf> = Vec::new();
 
     for rp in remote_paths {
-        let base = rp
-            .rsplit('/')
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("item");
-        let dest = local_dir.join(base);
-        let out = output_timeout(
+        // `adb pull` overwrites its target, so pull under a private name and rename after.
+        let temp = temporary_part_path(&local_dir.join("item"));
+        let pulled = output_timeout(
             new_hidden_command(&adb)
-            .args(["-s", serial, "pull", &rp, &dest.display().to_string()])
+            .args(["-s", serial, "pull", &rp, &temp.display().to_string()])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),
             PULL_PUSH_TIMEOUT,
-        ).await?;
-        if !out.status.success() {
-            return Err(QspError::Usb(
+        ).await;
+        let finished = match pulled {
+            Ok(out) if out.status.success() => {
+                let mut res = finalize_pull(&temp, &rp, local_dir);
+                // On Windows, antivirus or the search indexer can briefly hold new files open.
+                for _ in 0..5 {
+                    if res.is_ok() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    res = finalize_pull(&temp, &rp, local_dir);
+                }
+                res.map_err(QspError::from)
+            }
+            Ok(out) => Err(QspError::Usb(
                 String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            ));
+            )),
+            Err(e) => Err(e.into()),
+        };
+        match finished {
+            Ok((path, size)) => {
+                total_bytes += size;
+                saved_paths.push(path);
+            }
+            Err(e) => return Err(keep_incomplete_folder(&temp, &rp, local_dir, e)),
         }
-        if let Ok(m) = std::fs::metadata(&dest) {
-            total_bytes += m.len();
-        }
-        count += 1;
     }
 
     let elapsed_ms = start.elapsed().as_millis().max(1) as u64;
     let avg_bps = (total_bytes as u128 * 1000 / elapsed_ms as u128) as u64;
     Ok(UsbTransferResult {
-        files_transferred: count,
+        files_transferred: saved_paths.len(),
         total_bytes,
         duration_ms: elapsed_ms,
         average_bps: avg_bps,
+        saved_paths,
     })
 }
 
@@ -640,6 +707,7 @@ pub async fn usb_push_files(
         total_bytes,
         duration_ms: elapsed_ms,
         average_bps: avg_bps,
+        saved_paths: Vec::new(),
     })
 }
 
@@ -659,14 +727,36 @@ pub async fn usb_mkdir(serial: &str, path: &str) -> Result<()> {
     Ok(())
 }
 
+/// Only items *inside* shared storage may be deleted, never a storage root or its parents.
+fn is_deletable_remote_path(path: &str) -> bool {
+    if !path.starts_with('/') {
+        return false;
+    }
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    if parts.contains(&"..") {
+        return false;
+    }
+    let root_depth = match parts.as_slice() {
+        ["storage", "emulated" | "self", ..] => 3,
+        ["storage", ..] => 2,
+        ["data", "media", ..] => 3,
+        ["sdcard", ..] => 1,
+        _ => return false,
+    };
+    parts.len() > root_depth
+}
+
 pub async fn usb_delete(serial: &str, paths: Vec<String>) -> Result<()> {
+    if let Some(bad) = paths.iter().find(|p| !is_deletable_remote_path(p)) {
+        return Err(QspError::Invalid(format!("“{bad}” can't be deleted from here.")));
+    }
     let adb = require_adb()?;
     for p in paths {
         let cmd = format!("rm -rf {}", shell_escape(&p));
         let out = output_timeout(
             new_hidden_command(&adb)
             .args(["-s", serial, "shell", &cmd]),
-            ADB_TIMEOUT,
+            DELETE_TIMEOUT,
         ).await?;
         if !out.status.success() {
             return Err(QspError::Usb(
@@ -675,4 +765,49 @@ pub async fn usb_delete(serial: &str, paths: Vec<String>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finished_pull_never_replaces_local_items() {
+        let dir = std::env::temp_dir().join(format!("qsp-pull-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("Camera")).unwrap();
+        std::fs::write(dir.join("a.jpg"), "mine").unwrap();
+        std::fs::write(dir.join("Camera/mine.jpg"), "mine").unwrap();
+
+        let temp = temporary_part_path(&dir.join("item"));
+        std::fs::write(&temp, "phone").unwrap();
+        let (path, size) = finalize_pull(&temp, "/sdcard/DCIM/a.jpg", &dir).unwrap();
+        assert_eq!((path, size), (dir.join("a (1).jpg"), 5));
+        assert_eq!(std::fs::read(dir.join("a.jpg")).unwrap(), b"mine");
+
+        let temp = temporary_part_path(&dir.join("item"));
+        std::fs::create_dir_all(&temp).unwrap();
+        std::fs::write(temp.join("p.jpg"), "phone").unwrap();
+        let (path, _) = finalize_pull(&temp, "/sdcard/DCIM/Camera/", &dir).unwrap();
+        assert_eq!(path, dir.join("Camera (1)"));
+        assert!(path.join("p.jpg").exists() && dir.join("Camera/mine.jpg").exists());
+        assert!(!temp.exists());
+
+        let temp = temporary_part_path(&dir.join("item"));
+        std::fs::create_dir_all(&temp).unwrap();
+        std::fs::write(temp.join("p.jpg"), "phone").unwrap();
+        keep_incomplete_folder(&temp, "/sdcard/Trip", &dir, QspError::Usb("boom".into()));
+        assert!(dir.join("Trip (incomplete)/p.jpg").exists() && !temp.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storage_roots_cannot_be_deleted() {
+        for bad in ["", "/", "sdcard/a", "/sdcard", "/sdcard/", "/sdcard/.", "/sdcard/a/..",
+            "/storage/emulated/0", "/storage/1234-ABCD", "/data/media/0", "/system/app", "/mnt/user/0/primary"] {
+            assert!(!is_deletable_remote_path(bad), "{bad}");
+        }
+        for ok in ["/sdcard/a.txt", "/storage/emulated/0/DCIM", "/storage/1234-ABCD/x"] {
+            assert!(is_deletable_remote_path(ok), "{ok}");
+        }
+    }
 }

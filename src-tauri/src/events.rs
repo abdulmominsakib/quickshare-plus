@@ -1,6 +1,7 @@
 //! Engine event pump: forwards core events to the UI, records history, drives the tray
 //! activity model, plays sounds and pulls the popover forward for incoming requests.
 
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use qsp_core::{QspEvent, TransferDirection};
@@ -225,12 +226,13 @@ fn handle_event(handle: &AppHandle, ev: &mut QspEvent) {
             st.quick_clip_ids.lock_safe().remove(&id);
             // A request that popped the popover open passively and then went away
             // (sender canceled / timed out) shouldn't leave the popover stranded on screen.
-            if !st.has_pending_incoming() {
-                if let Some(pop) = handle.get_webview_window("popover") {
-                    if pop.is_visible().unwrap_or(false) && !pop.is_focused().unwrap_or(true) {
-                        let _ = pop.hide();
+            if !st.has_pending_incoming() && st.popover_passive.swap(false, Ordering::SeqCst) {
+                let app = handle.clone();
+                let _ = handle.run_on_main_thread(move || {
+                    if let Some(pop) = app.get_webview_window("popover") {
+                        crate::popover::hide_window(&pop.as_ref().window());
                     }
-                }
+                });
             }
             if !is_user_initiated(error) {
                 crate::sounds::play(handle, "failed");
