@@ -50,12 +50,24 @@ pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
 }
 
 /// Whether the app runs from an MSIX package (the Microsoft Store build).
+///
+/// The installer's version can have a package identity too (`windows/share-target`), but its
+/// executable lives outside that package and is updated by us, not by the Store.
 pub fn is_packaged() -> bool {
-    use windows_sys::Win32::Foundation::APPMODEL_ERROR_NO_PACKAGE;
-    use windows_sys::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
-    let mut len = 0u32;
-    // SAFETY: a zero length with a null buffer only asks whether there is a package name.
-    unsafe { GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) != APPMODEL_ERROR_NO_PACKAGE }
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::Storage::Packaging::Appx::GetCurrentPackagePath;
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: `len` is the size of `buf`; on success it is the length written, with the NUL.
+    if unsafe { GetCurrentPackagePath(&mut len, buf.as_mut_ptr()) } != ERROR_SUCCESS {
+        return false;
+    }
+    let package = PathBuf::from(String::from_utf16_lossy(&buf[..len.saturating_sub(1) as usize]));
+    // Canonical paths, so that links and letter case don't matter.
+    match (package.canonicalize(), std::env::current_exe().and_then(|p| p.canonicalize())) {
+        (Ok(package), Ok(exe)) => exe.starts_with(package),
+        _ => false,
+    }
 }
 
 /// `TaskId` of the startup task in `windows/AppxManifest.xml`. Windows ignores the `Run` registry

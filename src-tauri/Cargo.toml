@@ -58,6 +58,12 @@ windows-sys = { version = "0.59", features = [
 windows = { version = "0.62", features = [
     "ApplicationModel",
     "ApplicationModel_Activation",
+    "ApplicationModel_DataTransfer",
+    "ApplicationModel_DataTransfer_ShareTarget",
+    "Foundation",
+    "Storage",
+    "Storage_Search",
+    "Storage_Streams",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_System_Com",

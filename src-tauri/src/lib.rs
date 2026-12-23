@@ -9,6 +9,8 @@ mod tray_icons;
 mod updater;
 #[cfg(target_os = "windows")]
 mod win_platform;
+#[cfg(target_os = "windows")]
+mod win_share;
 
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
@@ -21,12 +23,12 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 use crate::state::{AppSettings, AppState, AutoCopyMode, MutexExt, RwLockExt, ShareHandoff};
 
-/// Read and consume a handoff file written by the macOS Share Extension.
+/// Read and consume a handoff file written by the macOS Share Extension or `win_share`.
 ///
 /// Any web page can open a `quickshareplus://` link, so the path is untrusted: only the exact
 /// files the extension creates (`…/QuickSharePlusHandoff/handoff-<uuid>.json`) are touched, and
 /// a file is deleted only once it has parsed as a real handoff payload.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn consume_handoff_file(raw: &str) -> Option<ShareHandoff> {
     const MAX_HANDOFF_BYTES: u64 = 32 * 1024 * 1024;
     // Resolve symlinks and `..` first so the checks below apply to the real file.
@@ -109,6 +111,12 @@ pub(crate) fn parse_cli_share_args(args: &[String]) -> Option<ShareHandoff> {
     let mut text_parts: Vec<String> = Vec::new();
 
     for arg in args.iter().skip(1) {
+        #[cfg(target_os = "windows")]
+        if let Some(shared) = win_share::take_handoff_arg(arg) {
+            files.extend(shared.files);
+            text_parts.extend(shared.text);
+            continue;
+        }
         if arg.is_empty() || arg.starts_with('-') {
             continue;
         }
@@ -225,6 +233,11 @@ pub fn run() {
                 .unwrap_or_else(|_| "qsp_core=info,quickshare_plus=info".into()),
         )
         .try_init();
+
+    #[cfg(target_os = "windows")]
+    if win_share::relay_share_activation() {
+        return;
+    }
 
     let launched_in_background = std::env::args().any(|a| a == "--background");
     // The Store version is started at sign-in without arguments.

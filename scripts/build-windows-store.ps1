@@ -88,6 +88,7 @@ New-Item -ItemType Directory -Path $soundsDir -Force | Out-Null
 
 # Copy executable and bundled sound resources
 Copy-Item $exePath (Join-Path $stageDir $exeName) -Force
+Copy-Item (Join-Path $RepoRoot "target\release\quickshare_plus_menu.dll") $stageDir -Force
 Copy-Item (Join-Path $RepoRoot "src-tauri\sounds\*.wav") $soundsDir -Force
 
 # Render Microsoft Store visual assets from the 1024x1024 master PNG
