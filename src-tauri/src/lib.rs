@@ -227,6 +227,10 @@ pub fn run() {
         .try_init();
 
     let launched_in_background = std::env::args().any(|a| a == "--background");
+    // The Store version is started at sign-in without arguments.
+    #[cfg(target_os = "windows")]
+    let launched_in_background =
+        launched_in_background || win_platform::launched_by_startup_task();
     let builder = tauri::Builder::default();
     #[cfg(target_os = "macos")]
     let builder = builder.activate_ignoring_other_apps(!launched_in_background);

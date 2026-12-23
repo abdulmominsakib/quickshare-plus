@@ -71,6 +71,18 @@ const ANDROID_VENDORS: &[&str] = &[
     "2ae5", // Fairphone
 ];
 
+/// `winget install Google.PlatformTools` unpacks here and adds the folder to PATH, but apps that
+/// are already running keep their old PATH.
+#[cfg(windows)]
+fn find_winget_adb(packages: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(packages)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("Google.PlatformTools_"))
+        .map(|e| e.path().join("platform-tools").join("adb.exe"))
+        .find(|p| p.is_file())
+}
+
 fn new_hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let cmd = Command::new(program);
     #[cfg(windows)]
@@ -119,6 +131,15 @@ pub fn find_adb_binary() -> Option<PathBuf> {
                 if pb.is_file() {
                     return Some(pb);
                 }
+            }
+        }
+        for (var, rel) in [
+            ("LOCALAPPDATA", r"Microsoft\WinGet\Packages"),
+            ("ProgramFiles", r"WinGet\Packages"),
+        ] {
+            let packages = std::env::var_os(var).map(|root| PathBuf::from(root).join(rel));
+            if let Some(adb) = packages.and_then(|p| find_winget_adb(&p)) {
+                return Some(adb);
             }
         }
         for candidate in [
@@ -263,29 +284,12 @@ pub async fn scan_usb_devices() -> UsbScanResult {
     // Also probe macOS USB hardware tree so MTP-only phones appear with helpful guidance
     #[cfg(target_os = "macos")]
     {
-        let mtp_devices = probe_macos_android_usb().await;
-        for mtp in mtp_devices {
-            // Skip phones already listed over ADB (same serial or model).
-            let dup = devices
-                .iter()
-                .any(|d| d.serial == mtp.serial || (d.transport == "adb" && d.model == mtp.model));
-            if !dup {
-                devices.push(mtp);
-            }
-        }
+        add_mtp_devices(&mut devices, probe_macos_android_usb().await);
     }
 
     #[cfg(target_os = "windows")]
     {
-        let mtp_devices = probe_windows_android_usb().await;
-        for mtp in mtp_devices {
-            let dup = devices
-                .iter()
-                .any(|d| d.serial == mtp.serial || (d.transport == "adb" && d.model == mtp.model));
-            if !dup {
-                devices.push(mtp);
-            }
-        }
+        add_mtp_devices(&mut devices, probe_windows_android_usb().await);
     }
 
     UsbScanResult {
@@ -295,6 +299,23 @@ pub async fn scan_usb_devices() -> UsbScanResult {
     }
 }
 
+/// Add phones seen on the USB bus, except those already listed (same serial, or same model over
+/// ADB). Windows can change the case of a serial.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn add_mtp_devices(devices: &mut Vec<UsbDeviceInfo>, found: Vec<UsbDeviceInfo>) {
+    for mtp in found {
+        let dup = devices.iter().any(|d| {
+            d.serial.eq_ignore_ascii_case(&mtp.serial)
+                || (d.transport == "adb" && d.model == mtp.model)
+        });
+        if !dup {
+            devices.push(mtp);
+        }
+    }
+}
+
+/// Only portable devices (`WPD`: file transfer and photo mode) count. The general `USB` class also
+/// holds mainboard parts and drives from companies that make phones too, such as Asus and Samsung.
 #[cfg(target_os = "windows")]
 async fn probe_windows_android_usb() -> Vec<UsbDeviceInfo> {
     let vid_pattern = ANDROID_VENDORS
@@ -302,8 +323,14 @@ async fn probe_windows_android_usb() -> Vec<UsbDeviceInfo> {
         .map(|v| v.to_ascii_uppercase())
         .collect::<Vec<_>>()
         .join("|");
+    // `exit 0`: PowerShell reports failure even for errors that were silenced.
     let script = format!(
-        "Get-PnpDevice -PresentOnly -Class USB,WPD -ErrorAction SilentlyContinue | Where-Object {{ $_.InstanceId -match 'VID_({vid_pattern})' }} | Select-Object FriendlyName,InstanceId | ConvertTo-Json -Compress"
+        "[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; \
+         Get-PnpDevice -PresentOnly -Class WPD -ErrorAction SilentlyContinue | \
+         Where-Object {{ $_.InstanceId -match 'VID_({vid_pattern})' }} | \
+         Select-Object FriendlyName,InstanceId,@{{n='Parent';e={{(Get-PnpDeviceProperty -InputObject $_ \
+         -KeyName DEVPKEY_Device_Parent -ErrorAction SilentlyContinue).Data}}}} | \
+         ConvertTo-Json -Compress; exit 0"
     );
     let Ok(out) = output_timeout(
         new_hidden_command("powershell.exe")
@@ -319,7 +346,13 @@ async fn probe_windows_android_usb() -> Vec<UsbDeviceInfo> {
     if !out.status.success() || out.stdout.is_empty() {
         return Vec::new();
     }
-    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+    parse_windows_usb_devices(&out.stdout)
+}
+
+/// Parse the probe's JSON: one object, or an array of them.
+#[cfg(target_os = "windows")]
+fn parse_windows_usb_devices(json: &[u8]) -> Vec<UsbDeviceInfo> {
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(json) else {
         return Vec::new();
     };
     let items: Vec<&serde_json::Value> = match &json {
@@ -336,9 +369,14 @@ async fn probe_windows_android_usb() -> Vec<UsbDeviceInfo> {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("Android USB Device")
                 .to_string();
-            let serial = item
-                .get("InstanceId")
-                .and_then(|v| v.as_str())
+            let field = |name: &str| item.get(name).and_then(|v| v.as_str());
+            // With USB debugging on, file transfer is one interface (`&MI_00`) of the phone, and
+            // only the phone itself, its parent, carries the serial number.
+            let serial = field("InstanceId")
+                .map(|id| match field("Parent") {
+                    Some(parent) if id.to_ascii_uppercase().contains("&MI_") => parent,
+                    _ => id,
+                })
                 .and_then(|id| id.rsplit('\\').next())
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("usb-mtp")
@@ -1023,6 +1061,53 @@ mod tests {
         keep_incomplete_folder(&temp, "/sdcard/Trip", &dir, QspError::Usb("boom".into()));
         assert!(dir.join("Trip (incomplete)/p.jpg").exists() && !temp.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_phone_with_usb_debugging_is_listed_once() {
+        let json = br#"[{"FriendlyName":"Galaxy S24","InstanceId":"USB\\VID_04E8&PID_6860&MI_00\\7&2A1B&0&0000","Parent":"USB\\VID_04E8&PID_6860\\R5CX10ABCDE"},
+            {"FriendlyName":"Pixel 9","InstanceId":"USB\\VID_18D1&PID_4EE1\\4A111FDAP0","Parent":"USB\\ROOT_HUB30\\4&1"}]"#;
+        let found = parse_windows_usb_devices(json);
+        assert_eq!(
+            found.iter().map(|d| d.serial.as_str()).collect::<Vec<_>>(),
+            ["R5CX10ABCDE", "4A111FDAP0"]
+        );
+
+        let mut devices = vec![UsbDeviceInfo {
+            serial: "r5cx10abcde".into(),
+            model: "SM S921B".into(),
+            state: "device".into(),
+            transport: "adb".into(),
+            android_version: None,
+            battery_level: None,
+            total_bytes: None,
+            free_bytes: None,
+        }];
+        add_mtp_devices(&mut devices, found);
+        assert_eq!(
+            devices.iter().map(|d| d.model.as_str()).collect::<Vec<_>>(),
+            ["SM S921B", "Pixel 9"]
+        );
+
+        // PowerShell writes a single device without the array.
+        let one = br#"{"FriendlyName":null,"InstanceId":"USB\\VID_18D1&PID_4EE1\\X1","Parent":null}"#;
+        assert_eq!(parse_windows_usb_devices(one)[0].serial, "X1");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn finds_adb_installed_by_winget() {
+        let packages = std::env::temp_dir().join(format!("qsp-winget-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(packages.join("Gyan.FFmpeg_x")).unwrap();
+        assert_eq!(find_winget_adb(&packages), None);
+        let tools = packages
+            .join("Google.PlatformTools_Microsoft.Winget.Source_8wekyb3d8bbwe")
+            .join("platform-tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::write(tools.join("adb.exe"), b"").unwrap();
+        assert_eq!(find_winget_adb(&packages), Some(tools.join("adb.exe")));
+        let _ = std::fs::remove_dir_all(&packages);
     }
 
     #[test]

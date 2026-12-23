@@ -18,7 +18,7 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::state::{
     find_resend_target, usb_import_key, AppSettings, AppState, AppStateSnapshot, HistoryEntry,
-    MutexExt, OutboundRecord, RwLockExt, TrayActivityState,
+    MutexExt, OutboundRecord, RwLockExt, TrayActivityState, UsbTransferGuard,
 };
 
 /// Windows reports AltGr as Ctrl+Alt, so a Ctrl+Alt shortcut would fire while typing
@@ -1023,7 +1023,7 @@ pub async fn copy_files_to_clipboard(app: AppHandle, paths: Vec<PathBuf>) -> Res
                     .map(|m| m.len() > 0 && m.len() <= MAX_DIRECT_IMAGE_BYTES)
                     .unwrap_or(false);
                 if ok_size {
-                    if let Ok(img) = image::open(img_path) {
+                    if let Some(img) = crate::win_platform::open_image_upright(img_path) {
                         let mut png = Vec::new();
                         let mut dib_file = Vec::new();
                         let png_ok = img
@@ -1106,20 +1106,15 @@ pub fn run_connection_doctor(state: State<'_, AppState>) -> DoctorReport {
 
 #[tauri::command]
 pub async fn usb_scan_devices(state: State<'_, AppState>) -> Result<UsbScanResult, String> {
-    if state.usb_importing.load(Ordering::SeqCst) {
-        // The tray already shows the import; leave it alone.
+    if state.usb_transfers.load(Ordering::SeqCst) > 0 {
+        // The tray already shows the copy; leave it alone.
         return Ok(usb::scan_usb_devices().await);
     }
     state.set_tray_state(TrayActivityState::UsbBusy {
         label: "USB Scan".into(),
     });
     let res = usb::scan_usb_devices().await;
-    let paused = state.settings.read_safe().visibility == VisibilityMode::Paused;
-    state.set_tray_state(if paused {
-        TrayActivityState::Paused
-    } else {
-        TrayActivityState::Idle
-    });
+    state.end_usb_activity();
     Ok(res)
 }
 
@@ -1137,6 +1132,7 @@ pub async fn usb_pull_files(
     device_name: String,
     remote_paths: Vec<String>,
 ) -> Result<UsbTransferResult, String> {
+    let running = UsbTransferGuard::start(&state.usb_transfers);
     state.set_tray_state(TrayActivityState::UsbBusy {
         label: "USB Pull…".into(),
     });
@@ -1144,13 +1140,8 @@ pub async fn usb_pull_files(
     let res = usb::usb_pull_files(&serial, remote_paths, &dl_dir)
         .await
         .map_err(|e| e.user_message());
-
-    let paused = state.settings.read_safe().visibility == VisibilityMode::Paused;
-    state.set_tray_state(if paused {
-        TrayActivityState::Paused
-    } else {
-        TrayActivityState::Idle
-    });
+    drop(running);
+    state.end_usb_activity();
 
     let res = res?;
     let entry = HistoryEntry::usb(&serial, device_name, res.saved_paths.clone(), &res);
@@ -1166,19 +1157,15 @@ pub async fn usb_push_files(
     local_paths: Vec<PathBuf>,
     remote_dir: String,
 ) -> Result<UsbTransferResult, String> {
+    let running = UsbTransferGuard::start(&state.usb_transfers);
     state.set_tray_state(TrayActivityState::UsbBusy {
         label: "USB Push…".into(),
     });
     let res = usb::usb_push_files(&serial, local_paths.clone(), &remote_dir)
         .await
         .map_err(|e| e.user_message());
-
-    let paused = state.settings.read_safe().visibility == VisibilityMode::Paused;
-    state.set_tray_state(if paused {
-        TrayActivityState::Paused
-    } else {
-        TrayActivityState::Idle
-    });
+    drop(running);
+    state.end_usb_activity();
 
     let res = res?;
     let entry = HistoryEntry::usb(&serial, device_name, local_paths, &res);
@@ -1242,6 +1229,7 @@ pub async fn usb_import_media(
     if state.usb_importing.swap(true, Ordering::SeqCst) {
         return Err("Another import is still running.".into());
     }
+    let running = UsbTransferGuard::start(&state.usb_transfers);
     state.usb_import_cancel.store(false, Ordering::SeqCst);
     state.set_tray_state(TrayActivityState::UsbBusy {
         label: "Importing…".into(),
@@ -1275,12 +1263,8 @@ pub async fn usb_import_media(
     })
     .await;
     state.save_usb_imports();
-    let paused = state.settings.read_safe().visibility == VisibilityMode::Paused;
-    state.set_tray_state(if paused {
-        TrayActivityState::Paused
-    } else {
-        TrayActivityState::Idle
-    });
+    drop(running);
+    state.end_usb_activity();
     state.usb_importing.store(false, Ordering::SeqCst);
     // Always the last event, so a view opened halfway through knows the import is over.
     let _ = app.emit("qsp:usb-import-progress", None::<UsbImportProgress>);
@@ -1442,15 +1426,31 @@ pub fn take_pending_share(state: State<'_, AppState>) -> Option<crate::state::Sh
     state.pending_share.lock_safe().take()
 }
 
+/// Run a Windows startup task call on a worker thread: it blocks, which the main thread must not.
+#[cfg(target_os = "windows")]
+async fn startup_task(
+    call: impl FnOnce() -> Result<bool, String> + Send + 'static,
+) -> Result<bool, String> {
+    tokio::task::spawn_blocking(call).await.map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
-pub fn get_launch_at_login(app: AppHandle) -> Result<bool, String> {
+pub async fn get_launch_at_login(app: AppHandle) -> Result<bool, String> {
     use tauri_plugin_autostart::ManagerExt;
+    #[cfg(target_os = "windows")]
+    if crate::win_platform::is_packaged() {
+        return startup_task(crate::win_platform::startup_task_enabled).await;
+    }
     app.autolaunch().is_enabled().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn set_launch_at_login(app: AppHandle, enabled: bool) -> Result<bool, String> {
+pub async fn set_launch_at_login(app: AppHandle, enabled: bool) -> Result<bool, String> {
     use tauri_plugin_autostart::ManagerExt;
+    #[cfg(target_os = "windows")]
+    if crate::win_platform::is_packaged() {
+        return startup_task(move || crate::win_platform::set_startup_task(enabled)).await;
+    }
     let al = app.autolaunch();
     let res = if enabled { al.enable() } else { al.disable() };
     res.map_err(|e| format!("Couldn't change Start at Login: {e}"))?;

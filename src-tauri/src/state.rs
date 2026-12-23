@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use chrono::Utc;
@@ -116,6 +116,22 @@ pub struct Activity {
     pub busy: Option<TrayActivityState>,
     pub flash: Option<FlashInfo>,
     pub flash_gen: u64,
+}
+
+/// Counts a running USB copy for as long as it lives, however the copy ends.
+pub struct UsbTransferGuard<'a>(&'a AtomicUsize);
+
+impl<'a> UsbTransferGuard<'a> {
+    pub fn start(running: &'a AtomicUsize) -> Self {
+        running.fetch_add(1, Ordering::SeqCst);
+        Self(running)
+    }
+}
+
+impl Drop for UsbTransferGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Physical-pixel rectangle of the tray icon, remembered from the last tray event.
@@ -427,6 +443,8 @@ pub struct AppState {
     /// Photos already imported over USB. Kept apart from the history, which can be cleared.
     pub usb_imports: Mutex<UsbImports>,
     pub usb_importing: AtomicBool,
+    /// Running USB copies in either direction, see `UsbTransferGuard`.
+    pub usb_transfers: AtomicUsize,
     pub usb_import_cancel: AtomicBool,
     /// Pending payload from the macOS Share Extension (drained on cold start or event).
     pub pending_share: Mutex<Option<ShareHandoff>>,
@@ -469,6 +487,7 @@ impl AppState {
             outbound: Mutex::new(HashMap::new()),
             usb_imports: Mutex::new(usb_imports),
             usb_importing: AtomicBool::new(false),
+            usb_transfers: AtomicUsize::new(0),
             usb_import_cancel: AtomicBool::new(false),
             pending_share: Mutex::new(None),
             active_banner: Mutex::new(None),
@@ -600,6 +619,25 @@ impl AppState {
             }
             _ => {}
         });
+    }
+
+    /// Clear the USB label in the tray once no USB copy is running any more.
+    pub fn end_usb_activity(&self) {
+        if self.usb_transfers.load(Ordering::SeqCst) == 0 {
+            self.set_tray_state(TrayActivityState::Idle);
+        }
+    }
+
+    /// Whether closing the app now would cut off a transfer. An outgoing one counts from the
+    /// start, also while it is connecting or waiting for the other device to accept.
+    pub fn transfer_running(&self) -> bool {
+        let incoming_or_active = {
+            let a = self.activity.lock_safe();
+            !a.active.is_empty() || !a.pending.is_empty()
+        };
+        incoming_or_active
+            || !self.outbound.lock_safe().is_empty()
+            || self.usb_transfers.load(Ordering::SeqCst) > 0
     }
 
     pub fn sync_trust_to_manager(&self) {
@@ -794,6 +832,50 @@ mod tests {
         assert_eq!(found(&[peer("NEW1", "Pixel"), peer("Y", "Tab")]).as_deref(), Some("NEW1"));
         assert_eq!(found(&[peer("A", "Pixel"), peer("B", "Pixel")]), None);
         assert_eq!(found(&[peer("Y", "Tab")]), None);
+    }
+
+    #[test]
+    fn waiting_sends_and_usb_copies_count_as_running() {
+        let dir = std::env::temp_dir().join(format!("qsp-state-{}", uuid::Uuid::new_v4()));
+        let config = ManagerConfig {
+            download_dir: dir.clone(),
+            visibility: VisibilityMode::Paused,
+            ..Default::default()
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _in_runtime = rt.enter();
+        let manager = rt.block_on(QuickShareManager::start(config)).unwrap();
+        let state =
+            AppState::new(dir.clone(), manager, AppSettings::default(), Vec::new(), Vec::new());
+        assert!(!state.transfer_running());
+
+        // Sent, but the phone has not accepted yet: no progress event so far.
+        let record = OutboundRecord {
+            device: peer("A", "Pixel"),
+            source_paths: Vec::new(),
+            text: None,
+            resend_of: None,
+        };
+        state.outbound.lock_safe().insert("t1".into(), record);
+        assert!(state.transfer_running());
+        state.outbound.lock_safe().clear();
+
+        let label = TrayActivityState::UsbBusy { label: "USB Pull…".into() };
+        let first = UsbTransferGuard::start(&state.usb_transfers);
+        let second = UsbTransferGuard::start(&state.usb_transfers);
+        state.set_tray_state(label.clone());
+        drop(first);
+        state.end_usb_activity();
+        assert_eq!(*state.tray_state.read_safe(), label);
+        // Whatever else resets the tray, the copy still counts.
+        state.set_tray_state(TrayActivityState::Idle);
+        assert!(state.transfer_running());
+        drop(second);
+        state.end_usb_activity();
+        assert!(!state.transfer_running());
+
+        state.manager.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

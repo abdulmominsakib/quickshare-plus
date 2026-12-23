@@ -7,10 +7,12 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use image::codecs::jpeg::JpegEncoder;
-use image::ColorType;
+use image::{ColorType, DynamicImage, ImageDecoder, ImageReader};
 use tauri::window::{Effect, EffectsBuilder};
 use tauri::WebviewWindow;
 use windows::core::PCWSTR;
+use windows::ApplicationModel::Activation::ActivationKind;
+use windows::ApplicationModel::{AppInstance, StartupTask, StartupTaskState};
 use windows::Win32::Foundation::{S_FALSE, S_OK, SIZE};
 use windows::Win32::Graphics::Gdi::{
     DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
@@ -54,6 +56,80 @@ pub fn is_packaged() -> bool {
     let mut len = 0u32;
     // SAFETY: a zero length with a null buffer only asks whether there is a package name.
     unsafe { GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) != APPMODEL_ERROR_NO_PACKAGE }
+}
+
+/// `TaskId` of the startup task in `windows/AppxManifest.xml`. Windows ignores the `Run` registry
+/// key of a packaged app, so the Store version starts at sign-in through this task instead.
+const STARTUP_TASK_ID: &str = "QuickSharePlusStartup";
+
+fn startup_task() -> windows::core::Result<StartupTask> {
+    StartupTask::GetAsync(&STARTUP_TASK_ID.into())?.join()
+}
+
+fn is_enabled(state: StartupTaskState) -> bool {
+    matches!(state, StartupTaskState::Enabled | StartupTaskState::EnabledByPolicy)
+}
+
+/// Packaged app only. Blocks, so not for the main thread.
+pub fn startup_task_enabled() -> Result<bool, String> {
+    startup_task()
+        .and_then(|task| task.State())
+        .map(is_enabled)
+        .map_err(|e| e.to_string())
+}
+
+/// Packaged app only. Blocks, so not for the main thread. Returns whether it is on now.
+pub fn set_startup_task(enabled: bool) -> Result<bool, String> {
+    let change = || {
+        let task = startup_task()?;
+        if enabled {
+            task.RequestEnableAsync()?.join()
+        } else {
+            task.Disable()?;
+            task.State()
+        }
+    };
+    let state = change().map_err(|e| format!("Couldn't change Start at Login: {e}"))?;
+    startup_result(enabled, state)
+}
+
+/// Windows can refuse a change without reporting an error; tell the user why.
+fn startup_result(wanted: bool, state: StartupTaskState) -> Result<bool, String> {
+    if is_enabled(state) == wanted {
+        return Ok(wanted);
+    }
+    Err(match state {
+        StartupTaskState::DisabledByUser => {
+            "Start at Login was turned off in Windows. Turn it on in Settings > Apps > Startup."
+        }
+        StartupTaskState::DisabledByPolicy | StartupTaskState::EnabledByPolicy => {
+            "Start at Login is managed by your organization."
+        }
+        _ => "Windows didn't change Start at Login. Try Settings > Apps > Startup.",
+    }
+    .into())
+}
+
+/// Whether Windows started the packaged app at sign-in, rather than the user.
+pub fn launched_by_startup_task() -> bool {
+    is_packaged()
+        && AppInstance::GetActivatedEventArgs()
+            .and_then(|args| args.Kind())
+            .is_ok_and(|kind| kind == ActivationKind::StartupTask)
+}
+
+/// Open an image the way viewers show it: phones store photos unrotated plus an orientation tag,
+/// which `image::open` ignores.
+pub fn open_image_upright(path: &Path) -> Option<DynamicImage> {
+    let mut decoder = ImageReader::open(path).ok()?.into_decoder().ok()?;
+    // `image::open` does this check itself: a tiny file can claim to be gigabytes of pixels.
+    image::Limits::default().reserve(decoder.total_bytes()).ok()?;
+    let orientation = decoder.orientation().ok();
+    let mut img = DynamicImage::from_decoder(decoder).ok()?;
+    if let Some(orientation) = orientation {
+        img.apply_orientation(orientation);
+    }
+    Some(img)
 }
 
 fn read_personalize_dword(value_name: &str) -> Option<u32> {
@@ -402,6 +478,61 @@ mod tests {
         let jpeg_verbatim = shell_thumbnail_jpeg(&canonical, 160, 256 * 1024)
             .expect("thumbnail from canonical verbatim path");
         assert!(jpeg_verbatim.starts_with(&[0xFF, 0xD8]));
+    }
+
+    #[test]
+    fn phone_photos_open_upright() {
+        let mut jpeg = Vec::new();
+        JpegEncoder::new(&mut jpeg)
+            .encode(&[120u8; 40 * 20 * 3], 40, 20, ColorType::Rgb8.into())
+            .unwrap();
+        // An Exif block whose only entry says "rotate 90° clockwise".
+        let mut exif = vec![0xFF, 0xE1, 0, 34];
+        exif.extend(b"Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0");
+        let plain = jpeg.clone();
+        jpeg.splice(2..2, exif);
+
+        let path = std::env::temp_dir().join(format!("qsp-exif-{}.jpg", uuid::Uuid::new_v4()));
+        std::fs::write(&path, jpeg).unwrap();
+        let rotated = open_image_upright(&path).unwrap();
+        std::fs::write(&path, plain).unwrap();
+        let untagged = open_image_upright(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!((rotated.width(), rotated.height()), (20, 40));
+        assert_eq!((untagged.width(), untagged.height()), (40, 20));
+    }
+
+    #[test]
+    fn images_claiming_a_huge_size_are_refused() {
+        // A valid 60000x60000 RGBA header without pixels. BMP needs no checksums.
+        let mut bmp = Vec::from(*b"BM");
+        for v in [54u32, 0, 54, 40, 60_000, 60_000, 1 | (32 << 16), 0, 0, 0, 0, 0, 0] {
+            bmp.extend(v.to_le_bytes());
+        }
+        let path = std::env::temp_dir().join(format!("qsp-huge-{}.bmp", uuid::Uuid::new_v4()));
+        std::fs::write(&path, bmp).unwrap();
+        let decoder = ImageReader::open(&path).unwrap().into_decoder();
+        let claimed = decoder.map(|d| d.total_bytes());
+        let opened = open_image_upright(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(claimed.unwrap() > 10_000_000_000);
+        assert!(opened.is_none());
+    }
+
+    #[test]
+    fn startup_task_matches_the_manifest_and_explains_refusals() {
+        let manifest = include_str!("../windows/AppxManifest.xml");
+        assert!(manifest.contains(&format!("TaskId=\"{STARTUP_TASK_ID}\"")));
+
+        assert_eq!(startup_result(true, StartupTaskState::Enabled), Ok(true));
+        assert_eq!(startup_result(false, StartupTaskState::Disabled), Ok(false));
+        assert_eq!(startup_result(false, StartupTaskState::DisabledByUser), Ok(false));
+        assert!(startup_result(true, StartupTaskState::DisabledByUser)
+            .unwrap_err()
+            .contains("Settings > Apps > Startup"));
+        assert!(startup_result(false, StartupTaskState::EnabledByPolicy).is_err());
+        // Tests are not packaged.
+        assert!(!launched_by_startup_task());
     }
 
     #[test]

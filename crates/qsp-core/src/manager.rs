@@ -568,6 +568,12 @@ impl QuickShareManager {
         }
     }
 
+    /// Tell nearby devices we are gone, without stopping anything: `refresh_advertising` undoes it.
+    pub fn stop_advertising(&self) {
+        let _adv_guard = self.adv_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.mdns.stop_advertising();
+    }
+
     pub fn shutdown(&self) {
         self.accept_task.abort();
         self.mdns.shutdown();

@@ -238,7 +238,7 @@ pub(crate) fn generate_thumbnail_data_url(path: &Path) -> Option<String> {
     }
 
     if kind == "photo" {
-        if let Ok(img) = image::open(path) {
+        if let Some(img) = crate::win_platform::open_image_upright(path) {
             let thumb = img.thumbnail(160, 160).to_rgb8();
             let mut jpeg = Vec::new();
             let mut encoder = JpegEncoder::new_with_quality(Cursor::new(&mut jpeg), 82);

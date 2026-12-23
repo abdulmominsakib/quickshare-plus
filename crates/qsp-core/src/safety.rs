@@ -182,18 +182,21 @@ fn sanitize_component(raw: &str) -> Option<String> {
             other => other,
         })
         .collect();
-    // Windows silently strips trailing dots and spaces, which breaks collision checks.
-    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+    // Windows silently strips trailing dots and spaces, so the file would not be found under the
+    // name we think it has. Shortening can expose new ones, hence the second trim.
+    let shortened = truncate_component(trim_name(&cleaned), MAX_COMPONENT_BYTES);
+    let name = trim_name(&shortened);
+    if name.is_empty() {
         None
+    } else if is_windows_reserved_name(name) {
+        Some(format!("_{name}"))
     } else {
-        let guarded = if is_windows_reserved_name(trimmed) {
-            format!("_{trimmed}")
-        } else {
-            trimmed.to_string()
-        };
-        Some(truncate_component(&guarded, MAX_COMPONENT_BYTES))
+        Some(name.to_string())
     }
+}
+
+fn trim_name(name: &str) -> &str {
+    name.trim().trim_end_matches(['.', ' '])
 }
 
 const MAX_COMPONENT_BYTES: usize = 200;
@@ -613,6 +616,32 @@ mod tests {
         assert_eq!(sanitize_component("foo. ").as_deref(), Some("foo"));
         assert_eq!(sanitize_component("...   "), None);
         assert_eq!(sanitize_component("CONSOLE.txt").as_deref(), Some("CONSOLE.txt"));
+    }
+
+    #[test]
+    fn shortened_names_match_what_ends_up_on_disk() {
+        let root = std::env::temp_dir().join(format!("qsp-long-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        // The cut at 200 bytes lands right after a space, a dot, or both.
+        for tail in [" tail words", ". tail words", " . tail"] {
+            let long = format!("{}{tail}", "a".repeat(MAX_COMPONENT_BYTES - 1));
+            let name = sanitize_component(&long).unwrap();
+            assert!(name.len() <= MAX_COMPONENT_BYTES && !name.ends_with([' ', '.']), "{name:?}");
+
+            let dest = safe_destination_path(&format!("{long}/inner.txt"), &root, &HashSet::new());
+            create_dirs_inside_root(dest.parent().unwrap(), &root).unwrap();
+            let temp = temporary_part_path(&dest);
+            std::fs::write(&temp, b"x").unwrap();
+            let saved = commit_no_replace(&temp, &dest, &root).unwrap();
+            let folder = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+            assert_eq!(saved, folder.join("inner.txt"));
+            std::fs::remove_dir_all(&folder).unwrap();
+        }
+        // Shortening must not uncover a reserved name or leave nothing but dots.
+        let reserved = format!("CON{}x", " ".repeat(MAX_COMPONENT_BYTES));
+        assert_eq!(sanitize_component(&reserved).as_deref(), Some("_CON"));
+        assert_eq!(sanitize_component(&format!("{}{}", ".".repeat(300), "x".repeat(20))), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

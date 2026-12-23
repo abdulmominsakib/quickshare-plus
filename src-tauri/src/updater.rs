@@ -11,7 +11,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_updater::{Error as UpdaterError, Update, UpdaterExt};
 
-use crate::state::{AppState, MutexExt, RwLockExt, TrayActivityState};
+use crate::state::{AppState, MutexExt, RwLockExt};
 
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(8);
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -128,15 +128,33 @@ async fn fetch_update(app: &AppHandle) -> Result<Option<Update>, UpdaterError> {
         Err(_) => builder,
     };
     // Windows only: the installer takes over from here and the process exits without
-    // `RunEvent::Exit`, so say goodbye to peers first.
+    // `RunEvent::Exit`, so say goodbye to peers and take the tray icon away first. The installer
+    // can still fail to start, so do nothing here that `resume_after_failed_install` can't undo.
     let handle = app.clone();
     let builder = builder.on_before_exit(move || {
-        handle.state::<AppState>().manager.shutdown();
-        handle.cleanup_before_exit();
+        handle.state::<AppState>().manager.stop_advertising();
+        set_tray_visible(&handle, false);
     });
     match builder.build()?.check().await {
         Err(UpdaterError::TargetNotFound(_) | UpdaterError::TargetsNotFound(_)) => Ok(None),
         other => other,
+    }
+}
+
+fn set_tray_visible(app: &AppHandle, visible: bool) {
+    if let Some(tray) = app.tray_by_id(crate::popover::TRAY_ID) {
+        if let Err(e) = tray.set_visible(visible) {
+            tracing::warn!("could not change the tray icon: {e}");
+        }
+    }
+}
+
+/// The installer did not start (blocked by antivirus or policy, say): keep running as before.
+#[cfg(target_os = "windows")]
+fn resume_after_failed_install(app: &AppHandle) {
+    set_tray_visible(app, true);
+    if let Err(e) = app.state::<AppState>().manager.refresh_advertising() {
+        tracing::warn!("could not become visible again after a failed update: {e}");
     }
 }
 
@@ -186,11 +204,7 @@ async fn check(app: &AppHandle, user_requested: bool) -> UpdateStatus {
 }
 
 fn transfer_running(app: &AppHandle) -> bool {
-    let state = app.state::<AppState>();
-    let activity = state.activity.lock_safe();
-    !activity.active.is_empty()
-        || !activity.pending.is_empty()
-        || matches!(activity.busy, Some(TrayActivityState::UsbBusy { .. }))
+    app.state::<AppState>().transfer_running()
 }
 
 async fn wait_for_transfers(app: &AppHandle) {
@@ -229,9 +243,18 @@ async fn download_and_install(app: &AppHandle, update: Update) -> Result<(), Upd
     set_status(app, |s| s.phase = UpdatePhase::Installing);
     // Blocks on disk work, and on macOS possibly on an administrator prompt. On Windows this
     // starts the installer and exits the app.
-    tauri::async_runtime::spawn_blocking(move || update.install(bytes))
+    let installed = tauri::async_runtime::spawn_blocking(move || update.install(bytes))
         .await
-        .map_err(UpdaterError::Tauri)??;
+        .map_err(UpdaterError::Tauri)
+        .and_then(|res| res);
+    #[cfg(target_os = "windows")]
+    if installed.is_err() {
+        let handle = app.clone();
+        // Waits for the network, so not on the async runtime.
+        let _ = tauri::async_runtime::spawn_blocking(move || resume_after_failed_install(&handle))
+            .await;
+    }
+    installed?;
 
     // A transfer may have started while installing; the old version keeps running until then.
     wait_for_transfers(app).await;
