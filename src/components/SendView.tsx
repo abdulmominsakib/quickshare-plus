@@ -135,59 +135,60 @@ export function SendView({
       )}
 
       {/* Header */}
-      <div className="flex items-center justify-between gap-4" data-tauri-drag-region>
-        <div>
-          <h1 className="text-[20px] font-semibold tracking-tight text-[var(--text-primary)]">
-            Send
-          </h1>
-          <p className="text-[12.5px] text-[var(--text-secondary)]">
-            Drop files, folders, or send instant links &amp; clipboard text
-          </p>
+      <div data-tauri-drag-region>
+        <h1 className="text-[20px] font-semibold tracking-tight text-[var(--text-primary)]">
+          Send
+        </h1>
+        <p className="text-[12.5px] text-[var(--text-secondary)]">
+          Drop files, folders, or send instant links &amp; clipboard text
+        </p>
+      </div>
+
+      {/* What to send on the left, shortcuts on the right */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="inline-flex h-8 p-0.5 rounded-full bg-[var(--bg-surface)] border border-[var(--border-hairline)]">
+          <button
+            onClick={() => setComposerMode("files")}
+            className={`px-3 rounded-full whitespace-nowrap text-[12px] font-medium flex items-center gap-1.5 cursor-pointer transition-colors ${
+              composerMode === "files"
+                ? "bg-[var(--bg-surface-elevated)] text-[var(--text-primary)] shadow-xs"
+                : "text-[var(--text-secondary)]"
+            }`}
+          >
+            <FilePlus2 className="w-3.5 h-3.5 shrink-0" /> Files
+          </button>
+          <button
+            onClick={() => setComposerMode("text")}
+            className={`px-3 rounded-full whitespace-nowrap text-[12px] font-medium flex items-center gap-1.5 cursor-pointer transition-colors ${
+              composerMode === "text"
+                ? "bg-[var(--bg-surface-elevated)] text-[var(--text-primary)] shadow-xs"
+                : "text-[var(--text-secondary)]"
+            }`}
+          >
+            <Type className="w-3.5 h-3.5 shrink-0" /> Text &amp; Link
+          </button>
         </div>
 
         <div className="flex items-center gap-2">
           <button
             onClick={() => onQuickSendClipboard()}
-            className="px-3 py-1.5 rounded-full bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] border border-[var(--border-hairline)] text-[12px] font-medium text-[var(--text-primary)] flex items-center gap-1.5 cursor-pointer"
+            className="px-3 h-8 rounded-full whitespace-nowrap bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] border border-[var(--border-hairline)] text-[12px] font-medium text-[var(--text-primary)] flex items-center gap-1.5 cursor-pointer"
             title={`Send current ${osDisplayName(platform)} clipboard (${clipboardShortcutLabel(platform)})`}
           >
-            <ClipboardPaste className="w-3.5 h-3.5 text-[var(--accent)]" />
+            <ClipboardPaste className="w-3.5 h-3.5 shrink-0 text-[var(--accent)]" />
             Send Clipboard
-            <kbd className="px-1 py-0.5 rounded bg-[var(--bg-subtle)] text-[10px] text-[var(--text-secondary)]">
+            <kbd className="px-1 rounded leading-4 bg-[var(--bg-subtle)] text-[10px] text-[var(--text-secondary)]">
               {clipboardShortcutLabel(platform)}
             </kbd>
           </button>
 
           <button
             onClick={onOpenSendQr}
-            className="px-3 py-1.5 rounded-full bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] border border-[var(--border-hairline)] text-[12px] font-medium text-[var(--text-primary)] flex items-center gap-1.5 cursor-pointer"
+            className="px-3 h-8 rounded-full whitespace-nowrap bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] border border-[var(--border-hairline)] text-[12px] font-medium text-[var(--text-primary)] flex items-center gap-1.5 cursor-pointer"
           >
-            <QrCode className="w-3.5 h-3.5 text-[var(--accent)]" />
+            <QrCode className="w-3.5 h-3.5 shrink-0 text-[var(--accent)]" />
             Show Send QR
           </button>
-
-          <div className="inline-flex p-0.5 rounded-full bg-[var(--bg-surface)] border border-[var(--border-hairline)]">
-            <button
-              onClick={() => setComposerMode("files")}
-              className={`px-3 py-1 rounded-full text-[12px] font-medium flex items-center gap-1.5 cursor-pointer transition-colors ${
-                composerMode === "files"
-                  ? "bg-[var(--bg-surface-elevated)] text-[var(--text-primary)] shadow-xs"
-                  : "text-[var(--text-secondary)]"
-              }`}
-            >
-              <FilePlus2 className="w-3.5 h-3.5" /> Files
-            </button>
-            <button
-              onClick={() => setComposerMode("text")}
-              className={`px-3 py-1 rounded-full text-[12px] font-medium flex items-center gap-1.5 cursor-pointer transition-colors ${
-                composerMode === "text"
-                  ? "bg-[var(--bg-surface-elevated)] text-[var(--text-primary)] shadow-xs"
-                  : "text-[var(--text-secondary)]"
-              }`}
-            >
-              <Type className="w-3.5 h-3.5" /> Text &amp; Link
-            </button>
-          </div>
         </div>
       </div>
 
