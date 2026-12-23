@@ -41,6 +41,7 @@
 - **High-Throughput Rust Transfer Pipeline** — Pipelined async `512 KiB` disk I/O, bounded channels, hardware-friendly RustCrypto AES-256-CBC + HMAC-SHA256 encryption, and `2 MiB` tuned TCP buffers (`TCP_NODELAY`) for fast LAN transfers.
 - **Unlimited Files & Nested Folders** — Drag and drop any number of files or deeply nested directories while preserving folder hierarchy, with built-in path-traversal protection.
 - **Instant Text & URL Payloads** — Send and receive `http`/`https` links and clipboard text directly, with automatic macOS clipboard copy for Trusted & QR-paired devices (skipping sensitive items), one-click copy/open, and a global `⌥⌘C` Send Clipboard shortcut.
+- **USB Photo Import** — Browse the photos and videos on a connected phone as thumbnails and import only the ones you don't have yet, with their original dates.
 - **Receive Rules** — Optionally sort received files into **Photos**, **Videos**, **Audio** and **Documents**, and give each trusted device its own folder.
 - **Retry & Send Again** — A send that fails stays in Activity with a **Retry** button, and anything you sent before can be sent again in one click.
 - **End-to-End Encryption & Trusted Devices** — UKEY2 P-256 ECDH key exchange with 4-digit PIN verification by default, plus opt-in cryptographic Trusted Device pinning for instant future transfers.

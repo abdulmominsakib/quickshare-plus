@@ -6,7 +6,10 @@ use std::time::{Duration, Instant};
 use tokio::process::Command;
 
 use crate::error::{QspError, Result};
-use crate::safety::{commit_no_replace, safe_destination_path, temporary_part_path};
+use crate::safety::{
+    commit_no_replace, has_enough_disk_space, media_kind, safe_destination_path,
+    temporary_part_path,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -163,6 +166,7 @@ const ADB_TIMEOUT: Duration = Duration::from_secs(8);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Large folders take a while to delete.
 const DELETE_TIMEOUT: Duration = Duration::from_secs(60 * 5);
+const PREVIEW_TIMEOUT: Duration = Duration::from_secs(30);
 const PULL_PUSH_TIMEOUT: Duration = Duration::from_secs(60 * 30);
 
 /// Run a command with a hard timeout; the child is killed if it is dropped on timeout.
@@ -607,6 +611,207 @@ fn keep_incomplete_folder(temp: &Path, remote_path: &str, local_dir: &Path, err:
     }
 }
 
+/// Pull one file or folder to a free name in `local_dir`.
+async fn pull_one(
+    adb: &Path,
+    serial: &str,
+    remote_path: &str,
+    local_dir: &Path,
+    keep_dates: bool,
+) -> Result<(PathBuf, u64)> {
+    // `adb pull` overwrites its target, so pull under a private name and rename after.
+    let temp = temporary_part_path(&local_dir.join("item"));
+    let mut cmd = new_hidden_command(adb);
+    cmd.args(["-s", serial, "pull"]);
+    if keep_dates {
+        cmd.arg("-a");
+    }
+    let pulled = output_timeout(
+        cmd.arg(remote_path)
+            .arg(&temp)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+        PULL_PUSH_TIMEOUT,
+    )
+    .await;
+    let finished = match pulled {
+        Ok(out) if out.status.success() => {
+            let mut res = finalize_pull(&temp, remote_path, local_dir);
+            // On Windows, antivirus or the search indexer can briefly hold new files open.
+            for _ in 0..5 {
+                if res.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                res = finalize_pull(&temp, remote_path, local_dir);
+            }
+            res.map_err(QspError::from)
+        }
+        Ok(out) => Err(QspError::Usb(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        )),
+        Err(e) => Err(e.into()),
+    };
+    finished.map_err(|e| keep_incomplete_folder(&temp, remote_path, local_dir, e))
+}
+
+/// The phone's own serial number. adb's name for it changes with wireless debugging, where it is
+/// an address and port.
+pub async fn usb_device_key(serial: &str) -> String {
+    let hardware = match find_adb_binary() {
+        Some(adb) => adb_shell_trim(&adb, serial, "getprop ro.serialno").await,
+        None => None,
+    };
+    hardware.unwrap_or_else(|| serial.to_string())
+}
+
+/// A photo or video on the phone.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UsbMediaItem {
+    pub name: String,
+    pub path: String,
+    pub is_video: bool,
+    pub size: u64,
+    /// Seconds since 1970.
+    pub modified: i64,
+}
+
+const MEDIA_FOLDERS: &str = "/sdcard/DCIM /sdcard/Pictures /sdcard/Movies";
+const MEDIA_SCAN_TIMEOUT: Duration = Duration::from_secs(90);
+/// Give up on an import after this many failures in a row: the phone is probably unplugged.
+const MAX_FAILURES_IN_A_ROW: usize = 3;
+
+/// Every photo and video in the phone's camera and picture folders, newest first.
+pub async fn usb_list_media(serial: &str) -> Result<Vec<UsbMediaItem>> {
+    let adb = require_adb()?;
+    // `find` reports an error for one unreadable folder even if the rest is fine, hence `true`.
+    let cmd = format!(
+        "for d in {MEDIA_FOLDERS}; do [ -d $d ] && \
+         find $d -type f -exec stat -c '%s %Y %n' {{}} + 2>/dev/null; done; true"
+    );
+    let out = output_timeout(
+        new_hidden_command(adb)
+            .args(["-s", serial, "shell", &cmd])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+        MEDIA_SCAN_TIMEOUT,
+    )
+    .await?;
+    if !out.status.success() {
+        return Err(QspError::Usb(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
+    }
+    let mut items: Vec<UsbMediaItem> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(parse_media_line)
+        .collect();
+    items.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.path.cmp(&b.path)));
+    Ok(items)
+}
+
+/// Parse `<size> <mtime> <path>`. Skips other file types and anything hidden, such as
+/// `.thumbnails` and Android's `.trashed-…` files.
+fn parse_media_line(line: &str) -> Option<UsbMediaItem> {
+    let mut parts = line.trim_end_matches('\r').splitn(3, ' ');
+    let size = parts.next()?.parse().ok()?;
+    let modified = parts.next()?.parse().ok()?;
+    let path = parts.next()?;
+    if !path.starts_with("/sdcard/") || path.contains("/.") {
+        return None;
+    }
+    let is_video = match media_kind(Path::new(path)) {
+        "photo" => false,
+        "video" => true,
+        _ => return None,
+    };
+    Some(UsbMediaItem {
+        name: path.rsplit('/').next()?.to_string(),
+        path: path.to_string(),
+        is_video,
+        size,
+        modified,
+    })
+}
+
+/// Import photos and videos, keeping their dates. One bad file does not stop the rest.
+/// `on_item` hears about each item, and returns false to stop. Returns what was saved and how
+/// many failed.
+pub async fn usb_import_media(
+    serial: &str,
+    items: &[UsbMediaItem],
+    local_dir: &Path,
+    mut on_item: impl FnMut(&UsbMediaItem, bool) -> bool,
+) -> Result<(UsbTransferResult, usize)> {
+    let adb = require_adb()?;
+    std::fs::create_dir_all(local_dir)?;
+    if !has_enough_disk_space(local_dir, items.iter().map(|i| i.size).sum()) {
+        return Err(QspError::Usb(
+            "There isn't enough free disk space for these photos.".into(),
+        ));
+    }
+    let start = Instant::now();
+    let mut total_bytes = 0u64;
+    let mut saved_paths = Vec::new();
+    let mut failed = 0;
+    let mut failed_in_a_row = 0;
+    for item in items {
+        let res = pull_one(&adb, serial, &item.path, local_dir, true).await;
+        let go_on = on_item(item, res.is_ok());
+        match res {
+            Ok((path, size)) => {
+                total_bytes += size;
+                saved_paths.push(path);
+                failed_in_a_row = 0;
+            }
+            Err(e) => {
+                tracing::warn!("Photo import: could not copy a file: {e}");
+                failed += 1;
+                failed_in_a_row += 1;
+                if failed_in_a_row == MAX_FAILURES_IN_A_ROW {
+                    if saved_paths.is_empty() {
+                        return Err(e);
+                    }
+                    break;
+                }
+            }
+        }
+        if !go_on {
+            break;
+        }
+    }
+    let duration_ms = start.elapsed().as_millis().max(1) as u64;
+    let result = UsbTransferResult {
+        files_transferred: saved_paths.len(),
+        total_bytes,
+        duration_ms,
+        average_bps: (total_bytes as u128 * 1000 / duration_ms as u128) as u64,
+        saved_paths,
+    };
+    Ok((result, failed))
+}
+
+/// Copy one file from the phone to exactly `dest`, for a preview.
+pub async fn usb_fetch_file(serial: &str, remote_path: &str, dest: &Path) -> Result<()> {
+    let out = output_timeout(
+        new_hidden_command(require_adb()?)
+            .args(["-s", serial, "pull", remote_path])
+            .arg(dest)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+        PREVIEW_TIMEOUT,
+    )
+    .await?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(QspError::Usb(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ))
+    }
+}
+
 pub async fn usb_pull_files(
     serial: &str,
     remote_paths: Vec<String>,
@@ -619,40 +824,9 @@ pub async fn usb_pull_files(
     let mut saved_paths: Vec<PathBuf> = Vec::new();
 
     for rp in remote_paths {
-        // `adb pull` overwrites its target, so pull under a private name and rename after.
-        let temp = temporary_part_path(&local_dir.join("item"));
-        let pulled = output_timeout(
-            new_hidden_command(&adb)
-            .args(["-s", serial, "pull", &rp, &temp.display().to_string()])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped()),
-            PULL_PUSH_TIMEOUT,
-        ).await;
-        let finished = match pulled {
-            Ok(out) if out.status.success() => {
-                let mut res = finalize_pull(&temp, &rp, local_dir);
-                // On Windows, antivirus or the search indexer can briefly hold new files open.
-                for _ in 0..5 {
-                    if res.is_ok() {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(400)).await;
-                    res = finalize_pull(&temp, &rp, local_dir);
-                }
-                res.map_err(QspError::from)
-            }
-            Ok(out) => Err(QspError::Usb(
-                String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            )),
-            Err(e) => Err(e.into()),
-        };
-        match finished {
-            Ok((path, size)) => {
-                total_bytes += size;
-                saved_paths.push(path);
-            }
-            Err(e) => return Err(keep_incomplete_folder(&temp, &rp, local_dir, e)),
-        }
+        let (path, size) = pull_one(&adb, serial, &rp, local_dir, false).await?;
+        total_bytes += size;
+        saved_paths.push(path);
     }
 
     let elapsed_ms = start.elapsed().as_millis().max(1) as u64;
@@ -770,6 +944,57 @@ pub async fn usb_delete(serial: &str, paths: Vec<String>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_lines_keep_visible_photos_and_videos_only() {
+        let item = parse_media_line("17344 1767323045 /sdcard/DCIM/Camera/it's 1.jpg").unwrap();
+        assert_eq!((item.size, item.modified), (17344, 1767323045));
+        assert_eq!((item.name.as_str(), item.is_video), ("it's 1.jpg", false));
+        assert!(parse_media_line("9 1 /sdcard/Movies/a.MP4").unwrap().is_video);
+        for skipped in [
+            "9 1 /sdcard/Pictures/.thumbnails/1.jpg",
+            "9 1 /sdcard/DCIM/Camera/.trashed-1-a.jpg",
+            "9 1 /sdcard/DCIM/notes.txt",
+            "stat: '/sdcard/DCIM/a.jpg': Permission denied",
+            "",
+        ] {
+            assert_eq!(parse_media_line(skipped), None, "{skipped}");
+        }
+    }
+
+    /// Needs a phone or emulator with exactly the photos from the test setup, so it only runs
+    /// on request: `QSP_TEST_ADB_SERIAL=emulator-5554 cargo test -p qsp-core -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn imports_photos_from_a_connected_device() {
+        let serial = std::env::var("QSP_TEST_ADB_SERIAL").expect("QSP_TEST_ADB_SERIAL");
+        let mut items = usb_list_media(&serial).await.unwrap();
+        items.retain(|i| i.path.starts_with("/sdcard/DCIM/Camera/"));
+        assert!(!items.is_empty(), "put a photo in DCIM/Camera first");
+        let mut missing = items[0].clone();
+        missing.path = "/sdcard/DCIM/Camera/gone.jpg".into();
+        items.insert(0, missing);
+
+        let dir = std::env::temp_dir().join(format!("qsp-import-{}", uuid::Uuid::new_v4()));
+        let mut seen = Vec::new();
+        let (res, failed) = usb_import_media(&serial, &items, &dir, |_, ok| {
+            seen.push(ok);
+            true
+        })
+        .await
+        .unwrap();
+        assert_eq!((failed, res.files_transferred), (1, items.len() - 1));
+        assert_eq!(seen.iter().filter(|ok| !**ok).count(), 1);
+        for (item, path) in items[1..].iter().zip(&res.saved_paths) {
+            let meta = std::fs::metadata(path).unwrap();
+            assert_eq!(meta.len(), item.size);
+            let modified = meta.modified().unwrap();
+            let secs = modified.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            assert_eq!(secs as i64, item.modified, "{}", path.display());
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), items.len() - 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn finished_pull_never_replaces_local_items() {

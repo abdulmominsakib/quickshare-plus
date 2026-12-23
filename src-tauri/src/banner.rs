@@ -133,7 +133,7 @@ pub fn build_banner(
 }
 
 #[cfg(target_os = "macos")]
-fn generate_thumbnail_data_url(path: &Path) -> Option<String> {
+pub(crate) fn generate_thumbnail_data_url(path: &Path) -> Option<String> {
     use base64::Engine as _;
     use std::process::{Command, Stdio};
 
@@ -218,7 +218,7 @@ fn generate_thumbnail_data_url(path: &Path) -> Option<String> {
 }
 
 #[cfg(target_os = "windows")]
-fn generate_thumbnail_data_url(path: &Path) -> Option<String> {
+pub(crate) fn generate_thumbnail_data_url(path: &Path) -> Option<String> {
     use base64::Engine as _;
     use image::codecs::jpeg::JpegEncoder;
     use std::io::Cursor;
@@ -263,7 +263,7 @@ fn generate_thumbnail_data_url(path: &Path) -> Option<String> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn generate_thumbnail_data_url(_path: &Path) -> Option<String> {
+pub(crate) fn generate_thumbnail_data_url(_path: &Path) -> Option<String> {
     None
 }
 

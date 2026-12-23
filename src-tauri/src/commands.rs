@@ -1,9 +1,9 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use chrono::Utc;
-use qsp_core::safety::expand_selection;
-use qsp_core::usb::{self, UsbEntry, UsbScanResult, UsbTransferResult};
+use qsp_core::safety::{expand_selection, media_kind, safe_folder_name};
+use qsp_core::usb::{self, UsbEntry, UsbMediaItem, UsbScanResult, UsbTransferResult};
 use qsp_core::{
     DeviceType, DoctorReport, QrPairingResult, QspError, RemoteDeviceInfo, SendQrSession, TextKind,
     TrustedDevice, VisibilityMode,
@@ -17,8 +17,8 @@ use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
 use crate::state::{
-    find_resend_target, AppSettings, AppState, AppStateSnapshot, HistoryEntry, MutexExt,
-    OutboundRecord, RwLockExt, TrayActivityState,
+    find_resend_target, usb_import_key, AppSettings, AppState, AppStateSnapshot, HistoryEntry,
+    MutexExt, OutboundRecord, RwLockExt, TrayActivityState,
 };
 
 /// Windows reports AltGr as Ctrl+Alt, so a Ctrl+Alt shortcut would fire while typing
@@ -1106,6 +1106,10 @@ pub fn run_connection_doctor(state: State<'_, AppState>) -> DoctorReport {
 
 #[tauri::command]
 pub async fn usb_scan_devices(state: State<'_, AppState>) -> Result<UsbScanResult, String> {
+    if state.usb_importing.load(Ordering::SeqCst) {
+        // The tray already shows the import; leave it alone.
+        return Ok(usb::scan_usb_devices().await);
+    }
     state.set_tray_state(TrayActivityState::UsbBusy {
         label: "USB Scan".into(),
     });
@@ -1149,30 +1153,8 @@ pub async fn usb_pull_files(
     });
 
     let res = res?;
-    let saved_paths = res.saved_paths.clone();
-    let names: Vec<String> = saved_paths
-        .iter()
-        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .collect();
-    state.push_history(HistoryEntry {
-        id: uuid::Uuid::new_v4().to_string(),
-        direction: "usb".into(),
-        device_name,
-        device_type: DeviceType::Phone,
-        file_names: names,
-        saved_paths,
-        text_content: None,
-        text_kind: None,
-        auto_copied: false,
-        total_bytes: res.total_bytes,
-        average_bps: res.average_bps,
-        duration_ms: res.duration_ms,
-        peer_fingerprint: Some(format!("usb:{serial}")),
-        timestamp: Utc::now().to_rfc3339(),
-        error: None,
-        source_paths: Vec::new(),
-        device_id: None,
-    });
+    let entry = HistoryEntry::usb(&serial, device_name, res.saved_paths.clone(), &res);
+    state.push_history(entry);
     Ok(res)
 }
 
@@ -1199,30 +1181,162 @@ pub async fn usb_push_files(
     });
 
     let res = res?;
-    let names: Vec<String> = local_paths
-        .iter()
-        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .collect();
-    state.push_history(HistoryEntry {
-        id: uuid::Uuid::new_v4().to_string(),
-        direction: "usb".into(),
-        device_name,
-        device_type: DeviceType::Phone,
-        file_names: names,
-        saved_paths: local_paths,
-        text_content: None,
-        text_kind: None,
-        auto_copied: false,
-        total_bytes: res.total_bytes,
-        average_bps: res.average_bps,
-        duration_ms: res.duration_ms,
-        peer_fingerprint: Some(format!("usb:{serial}")),
-        timestamp: Utc::now().to_rfc3339(),
-        error: None,
-        source_paths: Vec::new(),
-        device_id: None,
-    });
+    let entry = HistoryEntry::usb(&serial, device_name, local_paths, &res);
+    state.push_history(entry);
     Ok(res)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsbMediaEntry {
+    #[serde(flatten)]
+    pub item: UsbMediaItem,
+    pub imported: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsbImportResult {
+    pub imported: usize,
+    pub failed: usize,
+    pub canceled: bool,
+    pub total_bytes: u64,
+    pub folder: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UsbImportProgress {
+    done: usize,
+    total: usize,
+}
+
+/// Photos and videos on the phone, and which of them were imported before.
+#[tauri::command]
+pub async fn usb_list_media(
+    state: State<'_, AppState>,
+    serial: String,
+) -> Result<Vec<UsbMediaEntry>, String> {
+    let items = usb::usb_list_media(&serial).await.map_err(|e| e.user_message())?;
+    let device_key = usb::usb_device_key(&serial).await;
+    let imports = state.usb_imports.lock_safe();
+    let done = imports.get(&device_key);
+    Ok(items
+        .into_iter()
+        .map(|item| UsbMediaEntry {
+            imported: done.is_some_and(|d| d.contains(&usb_import_key(&item))),
+            item,
+        })
+        .collect())
+}
+
+/// Import photos into "<device> Photos" in the download folder and remember them.
+#[tauri::command]
+pub async fn usb_import_media(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    serial: String,
+    device_name: String,
+    items: Vec<UsbMediaItem>,
+) -> Result<UsbImportResult, String> {
+    if state.usb_importing.swap(true, Ordering::SeqCst) {
+        return Err("Another import is still running.".into());
+    }
+    state.usb_import_cancel.store(false, Ordering::SeqCst);
+    state.set_tray_state(TrayActivityState::UsbBusy {
+        label: "Importing…".into(),
+    });
+    let folder_name = safe_folder_name(&device_name).unwrap_or_else(|| "Phone".into());
+    let folder = state
+        .settings
+        .read_safe()
+        .download_dir
+        .join(format!("{folder_name} Photos"));
+
+    let device_key = usb::usb_device_key(&serial).await;
+    let total = items.len();
+    let mut done = 0;
+    let res = usb::usb_import_media(&serial, &items, &folder, |item, ok| {
+        done += 1;
+        if ok {
+            state
+                .usb_imports
+                .lock_safe()
+                .entry(device_key.clone())
+                .or_default()
+                .insert(usb_import_key(item));
+            // Now and then, so a crash does not make a long import start over.
+            if done % 25 == 0 {
+                state.save_usb_imports();
+            }
+        }
+        let _ = app.emit("qsp:usb-import-progress", Some(UsbImportProgress { done, total }));
+        !state.usb_import_cancel.load(Ordering::SeqCst)
+    })
+    .await;
+    state.save_usb_imports();
+    let paused = state.settings.read_safe().visibility == VisibilityMode::Paused;
+    state.set_tray_state(if paused {
+        TrayActivityState::Paused
+    } else {
+        TrayActivityState::Idle
+    });
+    state.usb_importing.store(false, Ordering::SeqCst);
+    // Always the last event, so a view opened halfway through knows the import is over.
+    let _ = app.emit("qsp:usb-import-progress", None::<UsbImportProgress>);
+
+    let (res, failed) = res.map_err(|e| e.user_message())?;
+    if !res.saved_paths.is_empty() {
+        let entry = HistoryEntry::usb(&serial, device_name, res.saved_paths.clone(), &res);
+        state.push_history(entry);
+    }
+    let canceled = done < total && state.usb_import_cancel.load(Ordering::SeqCst);
+    Ok(UsbImportResult {
+        imported: res.files_transferred,
+        // When the phone went away, also count the photos that were never tried.
+        failed: if canceled { failed } else { total - res.files_transferred },
+        canceled,
+        total_bytes: res.total_bytes,
+        folder,
+    })
+}
+
+#[tauri::command]
+pub fn usb_cancel_import(state: State<'_, AppState>) {
+    state.usb_import_cancel.store(true, Ordering::SeqCst);
+}
+
+/// Previews copy the whole file from the phone, so skip the big ones and take turns.
+const MAX_PREVIEW_BYTES: u64 = 40 * 1024 * 1024;
+static PREVIEW_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+
+#[tauri::command]
+pub async fn usb_media_thumbnail(
+    serial: String,
+    item: UsbMediaItem,
+) -> Result<Option<String>, String> {
+    let known_type = matches!(media_kind(Path::new(&item.path)), "photo" | "video");
+    if item.size > MAX_PREVIEW_BYTES || !known_type {
+        return Ok(None);
+    }
+    let _slot = PREVIEW_SLOTS.acquire().await.map_err(|e| e.to_string())?;
+    let ext = Path::new(&item.path)
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let temp = std::env::temp_dir().join(format!("qsp-preview-{}.{ext}", uuid::Uuid::new_v4()));
+    let fetched = usb::usb_fetch_file(&serial, &item.path, &temp).await;
+    tokio::task::spawn_blocking(move || {
+        let thumb = match fetched {
+            Ok(()) => Ok(crate::banner::generate_thumbnail_data_url(&temp)),
+            Err(e) => Err(e.user_message()),
+        };
+        let _ = std::fs::remove_file(&temp);
+        thumb
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

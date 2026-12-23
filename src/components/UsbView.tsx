@@ -16,6 +16,8 @@ import { formatBytes, formatSpeed } from "../lib/format";
 import { adbInstallCommand, deviceNoun, type Platform } from "../lib/platform";
 import { api } from "../lib/tauri";
 import type { UsbDeviceInfo, UsbEntry } from "../types";
+import { CupertinoSegmented } from "./CupertinoControls";
+import { UsbPhotos } from "./UsbPhotos";
 
 interface UsbViewProps {
   platform: Platform;
@@ -39,6 +41,7 @@ export function UsbView({ platform, onScanUpdate, onNotify, onRefreshHistory }: 
   const [currentPath, setCurrentPath] = useState("/sdcard");
   const [entries, setEntries] = useState<UsbEntry[]>([]);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
+  const [mode, setMode] = useState<"files" | "photos">("files");
   const [scanning, setScanning] = useState(false);
   const [loadingDir, setLoadingDir] = useState(false);
   const [busyTransfer, setBusyTransfer] = useState<string | null>(null);
@@ -199,13 +202,26 @@ export function UsbView({ platform, onScanUpdate, onNotify, onRefreshHistory }: 
             High-speed wired Android storage browser via ADB &amp; USB detection
           </p>
         </div>
-        <button
-          onClick={scan}
-          className="px-3.5 py-1.5 rounded-full bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] border border-[var(--border-hairline)] text-[12px] font-medium text-[var(--text-primary)] flex items-center gap-1.5 cursor-pointer"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${scanning ? "animate-spin" : ""}`} />
-          Scan USB
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          {activeDevice?.state === "device" && (
+            <CupertinoSegmented<"files" | "photos">
+              compact
+              value={mode}
+              onChange={setMode}
+              options={[
+                { id: "files", label: "Files" },
+                { id: "photos", label: "Photos" },
+              ]}
+            />
+          )}
+          <button
+            onClick={scan}
+            className="px-3.5 py-1.5 whitespace-nowrap rounded-full bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] border border-[var(--border-hairline)] text-[12px] font-medium text-[var(--text-primary)] flex items-center gap-1.5 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${scanning ? "animate-spin" : ""}`} />
+            Scan USB
+          </button>
+        </div>
       </div>
 
       {/* Connected Device Strip or Empty State */}
@@ -313,6 +329,13 @@ export function UsbView({ platform, onScanUpdate, onNotify, onRefreshHistory }: 
                   : `QuickShare+ detected your Android device over USB. Enable Developer Options → USB Debugging on your phone${adbAvailable ? "" : ` and install ADB on this ${deviceNoun(platform)} (${adbInstallCommand(platform)})`} to browse and transfer at full USB speed.`}
               </p>
             </div>
+          ) : activeDevice && mode === "photos" ? (
+            <UsbPhotos
+              key={activeDevice.serial}
+              device={activeDevice}
+              onNotify={onNotify}
+              onRefreshHistory={onRefreshHistory}
+            />
           ) : (
             activeDevice && (
               <div className="glass-card rounded-2xl flex-1 flex flex-col min-h-0 overflow-hidden">

@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use chrono::Utc;
+use qsp_core::usb::{UsbMediaItem, UsbTransferResult};
 use qsp_core::{
     CompletedTransfer, DeviceType, ManagerConfig, QuickShareManager, ReceiveRules, RemoteDeviceInfo, TextKind,
     TransferDirection, TrustedDevice, VisibilityMode,
@@ -245,6 +246,15 @@ pub struct HistoryEntry {
     pub device_id: Option<String>,
 }
 
+/// Which photos were imported from each phone, by serial number.
+pub type UsbImports = HashMap<String, HashSet<String>>;
+
+/// Identifies one version of a photo: an edited photo has another size or date, so it counts
+/// as new again.
+pub fn usb_import_key(item: &UsbMediaItem) -> String {
+    format!("{}|{}|{}", item.path, item.size, item.modified)
+}
+
 /// What an outgoing transfer is sending and to whom, kept until it ends.
 #[derive(Debug, Clone)]
 pub struct OutboundRecord {
@@ -256,6 +266,36 @@ pub struct OutboundRecord {
 }
 
 impl HistoryEntry {
+    pub fn usb(
+        serial: &str,
+        device_name: String,
+        saved_paths: Vec<PathBuf>,
+        res: &UsbTransferResult,
+    ) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            direction: "usb".into(),
+            device_name,
+            device_type: DeviceType::Phone,
+            file_names: saved_paths
+                .iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect(),
+            saved_paths,
+            text_content: None,
+            text_kind: None,
+            auto_copied: false,
+            total_bytes: res.total_bytes,
+            average_bps: res.average_bps,
+            duration_ms: res.duration_ms,
+            peer_fingerprint: Some(format!("usb:{serial}")),
+            timestamp: Utc::now().to_rfc3339(),
+            error: None,
+            source_paths: Vec::new(),
+            device_id: None,
+        }
+    }
+
     pub fn failed_send(id: String, record: OutboundRecord, error: String) -> Self {
         let (text_content, text_kind) = record.text.unzip();
         Self {
@@ -384,6 +424,10 @@ pub struct AppState {
     pub quick_clip_ids: Mutex<HashSet<String>>,
     /// Running outgoing transfers by id.
     pub outbound: Mutex<HashMap<String, OutboundRecord>>,
+    /// Photos already imported over USB. Kept apart from the history, which can be cleared.
+    pub usb_imports: Mutex<UsbImports>,
+    pub usb_importing: AtomicBool,
+    pub usb_import_cancel: AtomicBool,
     /// Pending payload from the macOS Share Extension (drained on cold start or event).
     pub pending_share: Mutex<Option<ShareHandoff>>,
     /// Currently displayed AirDrop-style completion banner.
@@ -407,6 +451,7 @@ impl AppState {
         } else {
             TrayActivityState::Idle
         };
+        let usb_imports = read_json(&data_dir.join("usb_imports.json")).unwrap_or_default();
         Self {
             data_dir,
             manager,
@@ -422,6 +467,9 @@ impl AppState {
             tray_rect: Mutex::new(None),
             quick_clip_ids: Mutex::new(HashSet::new()),
             outbound: Mutex::new(HashMap::new()),
+            usb_imports: Mutex::new(usb_imports),
+            usb_importing: AtomicBool::new(false),
+            usb_import_cancel: AtomicBool::new(false),
             pending_share: Mutex::new(None),
             active_banner: Mutex::new(None),
             banner_gen: AtomicU64::new(0),
@@ -442,6 +490,14 @@ impl AppState {
         }
         let history = read_json::<Vec<HistoryEntry>>(&data_dir.join("history.json")).unwrap_or_default();
         (settings, trusted, history)
+    }
+
+    pub fn save_usb_imports(&self) {
+        let _g = self.persist_lock.lock_safe();
+        let imports = self.usb_imports.lock_safe().clone();
+        if let Err(e) = write_json(&self.data_dir.join("usb_imports.json"), &imports) {
+            tracing::warn!("Failed to save the list of imported photos: {e}");
+        }
     }
 
     pub fn save_settings(&self) {

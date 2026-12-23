@@ -18,6 +18,8 @@ import type {
   TrustedDevice,
   UpdateStatus,
   UsbEntry,
+  UsbImportResult,
+  UsbMediaEntry,
   UsbScanResult,
   UsbTransferResult,
   VisibilityMode,
@@ -187,6 +189,17 @@ export async function listenUpdateStatus(cb: (status: UpdateStatus) => void): Pr
   return listen<UpdateStatus>("qsp:update-status", (event) => cb(event.payload));
 }
 
+/** How far a USB photo import is; null once it is over. */
+export async function listenUsbImportProgress(
+  cb: (progress: { done: number; total: number } | null) => void
+): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<{ done: number; total: number } | null>("qsp:usb-import-progress", (event) =>
+    cb(event.payload)
+  );
+}
+
 export const api = {
   getUpdateStatus: () => invoke<UpdateStatus>("get_update_status"),
   checkForUpdates: () => invoke<UpdateStatus>("check_for_updates"),
@@ -252,6 +265,12 @@ export const api = {
     localPaths: string[],
     remoteDir: string
   ) => invoke<UsbTransferResult>("usb_push_files", { serial, deviceName, localPaths, remoteDir }),
+  usbListMedia: (serial: string) => invoke<UsbMediaEntry[]>("usb_list_media", { serial }),
+  usbImportMedia: (serial: string, deviceName: string, items: UsbMediaEntry[]) =>
+    invoke<UsbImportResult>("usb_import_media", { serial, deviceName, items }),
+  usbCancelImport: () => invoke<void>("usb_cancel_import"),
+  usbMediaThumbnail: (serial: string, item: UsbMediaEntry) =>
+    invoke<string | null>("usb_media_thumbnail", { serial, item }),
   usbMkdir: (serial: string, path: string) => invoke<void>("usb_mkdir", { serial, path }),
   usbDelete: (serial: string, paths: string[]) => invoke<void>("usb_delete", { serial, paths }),
   previewSound: (name: SoundName) => invoke<void>("preview_sound", { name }),
@@ -435,6 +454,30 @@ function mockInvoke<T>(cmd: string, args?: Record<string, unknown>): T {
         { name: "Documents", path: "/sdcard/Documents", isDir: true, size: 4096, modified: "2026-12-07 11:40" },
         { name: "Notes.pdf", path: "/sdcard/Notes.pdf", isDir: false, size: 4_820_110, modified: "2026-12-08 14:10" },
       ] as T;
+    case "usb_list_media":
+      return Array.from({ length: 14 }, (_, i) => ({
+        name: i % 5 === 3 ? `PXL_202612${10 + i}.mp4` : `PXL_202612${10 + i}.jpg`,
+        path: `/sdcard/DCIM/Camera/PXL_202612${10 + i}`,
+        isVideo: i % 5 === 3,
+        size: 3_400_000 + i * 210_000,
+        modified: Math.floor(Date.now() / 1000) - i * 7200,
+        imported: i > 8,
+      })) as T;
+    case "usb_import_media": {
+      const items = (args?.items ?? []) as UsbMediaEntry[];
+      return {
+        imported: items.length,
+        failed: 0,
+        canceled: false,
+        totalBytes: items.reduce((sum, i) => sum + i.size, 0),
+        folder: "/Users/sakib/Downloads/QuickShare+/Pixel 9 Pro Photos",
+      } as T;
+    }
+    case "usb_media_thumbnail": {
+      const hue = ((args?.item as UsbMediaEntry).size / 10_000) % 360;
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="120"><rect width="160" height="120" fill="hsl(${hue} 55% 60%)"/></svg>`;
+      return `data:image/svg+xml,${encodeURIComponent(svg)}` as T;
+    }
     case "update_settings":
       return (args?.settings ?? mockSettings) as T;
     case "resend_transfer":

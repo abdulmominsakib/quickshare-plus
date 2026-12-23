@@ -258,6 +258,24 @@ export interface UsbEntry {
   modified: string;
 }
 
+export interface UsbMediaEntry {
+  name: string;
+  path: string;
+  isVideo: boolean;
+  size: number;
+  /** Seconds since 1970. */
+  modified: number;
+  imported: boolean;
+}
+
+export interface UsbImportResult {
+  imported: number;
+  failed: number;
+  canceled: boolean;
+  totalBytes: number;
+  folder: string;
+}
+
 export interface UsbTransferResult {
   filesTransferred: number;
   totalBytes: number;

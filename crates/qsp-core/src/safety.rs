@@ -270,7 +270,7 @@ impl ReceiveRules {
         let mut dir = root.to_path_buf();
         if let Some(device) = trusted_device.filter(|_| self.trusted_device_folders) {
             // The sender picks its own name, so it must stay a single folder name.
-            if let Some(folder) = sanitize_component(&device.replace(['/', '\\'], "_")) {
+            if let Some(folder) = safe_folder_name(device) {
                 enter_folder(&mut dir, &folder);
             }
         }
@@ -281,6 +281,11 @@ impl ReceiveRules {
         }
         dir
     }
+}
+
+/// Turn a device name into a single folder name. `None` if nothing usable is left.
+pub fn safe_folder_name(name: &str) -> Option<String> {
+    sanitize_component(&name.replace(['/', '\\'], "_"))
 }
 
 /// Step into a rule folder, unless something else already has that name (a file, or a link we
