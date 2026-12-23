@@ -6,6 +6,7 @@ import {
   Copy,
   ExternalLink,
   FolderOpen,
+  RotateCw,
   Trash2,
   Usb,
 } from "lucide-react";
@@ -18,10 +19,17 @@ interface ActivityViewProps {
   platform: Platform;
   history: HistoryEntry[];
   onClearHistory: () => Promise<void>;
+  onResend: (entry: HistoryEntry) => Promise<void>;
   onNotify: (msg: string, isError?: boolean, extra?: { durationMs?: number }) => void;
 }
 
-export function ActivityView({ platform, history, onClearHistory, onNotify }: ActivityViewProps) {
+export function ActivityView({
+  platform,
+  history,
+  onClearHistory,
+  onResend,
+  onNotify,
+}: ActivityViewProps) {
   const [filter, setFilter] = useState<"all" | "inbound" | "outbound" | "usb">("all");
   const [confirmClear, setConfirmClear] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -173,6 +181,11 @@ export function ActivityView({ platform, history, onClearHistory, onNotify }: Ac
                           Auto-copied
                         </span>
                       )}
+                      {item.error && (
+                        <span className="px-1.5 py-0.5 rounded bg-[var(--red)]/15 text-[var(--red)] text-[10px] font-semibold shrink-0">
+                          Not sent
+                        </span>
+                      )}
                     </div>
                     <div className="text-[12px] text-[var(--text-secondary)] tabular-nums mt-0.5">
                       {item.direction === "inbound"
@@ -180,13 +193,27 @@ export function ActivityView({ platform, history, onClearHistory, onNotify }: Ac
                         : item.direction === "usb"
                         ? "USB •"
                         : "To"}{" "}
-                      {item.deviceName} • {formatBytes(item.totalBytes)} •{" "}
-                      {formatSpeed(item.averageBps)} • {formatRelativeTime(item.timestamp)}
+                      {item.deviceName} •{" "}
+                      {item.error ??
+                        `${formatBytes(item.totalBytes)} • ${formatSpeed(item.averageBps)}`}{" "}
+                      • {formatRelativeTime(item.timestamp)}
                     </div>
                   </div>
                 </div>
 
                 <div className="flex items-center gap-1.5 shrink-0">
+                  {item.direction === "outbound" && (
+                    <button
+                      onClick={() => onResend(item)}
+                      className={`px-2.5 py-1.5 rounded-lg text-[12px] font-medium flex items-center gap-1 cursor-pointer ${
+                        item.error
+                          ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                          : "bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)]"
+                      }`}
+                    >
+                      <RotateCw className="w-3.5 h-3.5" /> {item.error ? "Retry" : "Send Again"}
+                    </button>
+                  )}
                   {item.textContent && (
                     <>
                       <button

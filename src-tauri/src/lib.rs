@@ -546,6 +546,7 @@ pub fn run() {
             commands::refresh_discovery,
             commands::inspect_selection,
             commands::start_send_files,
+            commands::resend_transfer,
             commands::start_send_text,
             commands::quick_send_clipboard,
             commands::cancel_transfer,

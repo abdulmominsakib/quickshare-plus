@@ -5,8 +5,8 @@ use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use chrono::Utc;
 use qsp_core::{
-    CompletedTransfer, DeviceType, ManagerConfig, QuickShareManager, TextKind, TransferDirection,
-    TrustedDevice, VisibilityMode,
+    CompletedTransfer, DeviceType, ManagerConfig, QuickShareManager, RemoteDeviceInfo, TextKind,
+    TransferDirection, TrustedDevice, VisibilityMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -219,6 +219,81 @@ pub struct HistoryEntry {
     pub duration_ms: u64,
     pub peer_fingerprint: Option<String>,
     pub timestamp: String,
+    /// Why a send failed. `None` means it completed.
+    #[serde(default)]
+    pub error: Option<String>,
+    /// What the user picked to send (files and folders), so it can be sent again as it was.
+    #[serde(default)]
+    pub source_paths: Vec<PathBuf>,
+    /// The device's id at the time. Android changes it now and then, see `find_resend_target`.
+    #[serde(default)]
+    pub device_id: Option<String>,
+}
+
+/// What an outgoing transfer is sending and to whom, kept until it ends.
+#[derive(Debug, Clone)]
+pub struct OutboundRecord {
+    pub device: RemoteDeviceInfo,
+    pub source_paths: Vec<PathBuf>,
+    pub text: Option<(String, TextKind)>,
+    /// The history entry this transfer sends again.
+    pub resend_of: Option<String>,
+}
+
+impl HistoryEntry {
+    pub fn failed_send(id: String, record: OutboundRecord, error: String) -> Self {
+        let (text_content, text_kind) = record.text.unzip();
+        Self {
+            id,
+            direction: "outbound".into(),
+            device_name: record.device.name,
+            device_type: record.device.device_type,
+            file_names: record
+                .source_paths
+                .iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect(),
+            saved_paths: Vec::new(),
+            text_content,
+            text_kind,
+            auto_copied: false,
+            total_bytes: 0,
+            average_bps: 0,
+            duration_ms: 0,
+            peer_fingerprint: record.device.fingerprint,
+            timestamp: Utc::now().to_rfc3339(),
+            error: Some(error),
+            source_paths: record.source_paths,
+            device_id: Some(record.device.id),
+        }
+    }
+
+    /// Entries from before `source_paths` existed only know the individual files.
+    pub fn resend_paths(&self) -> &[PathBuf] {
+        if self.source_paths.is_empty() {
+            &self.saved_paths
+        } else {
+            &self.source_paths
+        }
+    }
+}
+
+/// The nearby device a history entry was sent to. Device ids change when the phone restarts
+/// Quick Share, so fall back to the name, but only if exactly one device goes by it.
+pub fn find_resend_target<'a>(
+    entry: &HistoryEntry,
+    peers: &'a [RemoteDeviceInfo],
+) -> Option<&'a RemoteDeviceInfo> {
+    if let Some(peer) = peers.iter().find(|p| Some(&p.id) == entry.device_id.as_ref()) {
+        return Some(peer);
+    }
+    let mut same = peers
+        .iter()
+        .filter(|p| p.name == entry.device_name && p.device_type == entry.device_type);
+    match (same.next(), same.next()) {
+        (Some(peer), None) => Some(peer),
+        _ => None,
+    }
 }
 
 impl From<&CompletedTransfer> for HistoryEntry {
@@ -246,6 +321,9 @@ impl From<&CompletedTransfer> for HistoryEntry {
             duration_ms: c.duration_ms,
             peer_fingerprint: Some(c.peer_fingerprint.clone()),
             timestamp: Utc::now().to_rfc3339(),
+            error: None,
+            source_paths: Vec::new(),
+            device_id: None,
         }
     }
 }
@@ -289,6 +367,8 @@ pub struct AppState {
     pub tray_rect: Mutex<Option<TrayRect>>,
     /// Outbound transfers started via the quick-clipboard flow (for the "copied" sound).
     pub quick_clip_ids: Mutex<HashSet<String>>,
+    /// Running outgoing transfers by id.
+    pub outbound: Mutex<HashMap<String, OutboundRecord>>,
     /// Pending payload from the macOS Share Extension (drained on cold start or event).
     pub pending_share: Mutex<Option<ShareHandoff>>,
     /// Currently displayed AirDrop-style completion banner.
@@ -326,6 +406,7 @@ impl AppState {
             last_blur_hide_ms: AtomicU64::new(0),
             tray_rect: Mutex::new(None),
             quick_clip_ids: Mutex::new(HashSet::new()),
+            outbound: Mutex::new(HashMap::new()),
             pending_share: Mutex::new(None),
             active_banner: Mutex::new(None),
             banner_gen: AtomicU64::new(0),
@@ -381,6 +462,17 @@ impl AppState {
         if h.len() > 500 {
             h.truncate(500);
         }
+    }
+
+    /// Record how a send ended. Sending a failed entry again replaces it, so one file that took
+    /// three attempts does not leave three rows behind.
+    pub fn push_send_history_mem(&self, entry: HistoryEntry, resend_of: Option<&str>) {
+        if let Some(old) = resend_of {
+            self.history
+                .write_safe()
+                .retain(|h| h.id != old || h.error.is_none());
+        }
+        self.push_history_mem(entry);
     }
 
     pub fn push_history(&self, entry: HistoryEntry) {
@@ -588,6 +680,49 @@ mod tests {
         assert_eq!(parsed.last_text_target_id, None);
         assert!(parsed.sound_enabled);
         assert!(!parsed.show_in_dock);
+    }
+
+    fn peer(id: &str, name: &str) -> RemoteDeviceInfo {
+        RemoteDeviceInfo {
+            id: id.into(),
+            name: name.into(),
+            device_type: DeviceType::Phone,
+            addresses: Vec::new(),
+            port: 0,
+            qr_paired: false,
+            fingerprint: None,
+        }
+    }
+
+    #[test]
+    fn history_from_1_7_loads_and_resends_its_files() {
+        let old = r#"[{"id":"h1","direction":"outbound","deviceName":"Pixel","deviceType":"phone",
+            "fileNames":["a.jpg"],"savedPaths":["/tmp/a.jpg"],"textContent":null,"textKind":null,
+            "autoCopied":false,"totalBytes":5,"averageBps":5,"durationMs":1,
+            "peerFingerprint":"dev:1","timestamp":"2026-12-22T10:00:00Z"}]"#;
+        let entries: Vec<HistoryEntry> = serde_json::from_str(old).expect("1.7 history loads");
+        assert_eq!(entries[0].error, None);
+        assert_eq!(entries[0].resend_paths(), [PathBuf::from("/tmp/a.jpg")]);
+    }
+
+    #[test]
+    fn resend_finds_the_same_phone_but_never_guesses() {
+        let record = OutboundRecord {
+            device: peer("OLD1", "Pixel"),
+            source_paths: vec!["/tmp/Trip".into()],
+            text: None,
+            resend_of: None,
+        };
+        let entry = HistoryEntry::failed_send("t1".into(), record, "boom".into());
+        assert_eq!(entry.file_names, ["Trip"]);
+        let found = |peers: &[RemoteDeviceInfo]| {
+            find_resend_target(&entry, peers).map(|p| p.id.clone())
+        };
+
+        assert_eq!(found(&[peer("X", "Pixel"), peer("OLD1", "Renamed")]).as_deref(), Some("OLD1"));
+        assert_eq!(found(&[peer("NEW1", "Pixel"), peer("Y", "Tab")]).as_deref(), Some("NEW1"));
+        assert_eq!(found(&[peer("A", "Pixel"), peer("B", "Pixel")]), None);
+        assert_eq!(found(&[peer("Y", "Tab")]), None);
     }
 
     #[test]

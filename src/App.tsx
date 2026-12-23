@@ -120,6 +120,8 @@ export function App() {
     pinCode?: string;
     progress?: TransferProgress;
     speedHistory: number[];
+    /** Started from the history, so finishing it says nothing about what is staged. */
+    keepStaged?: boolean;
   } | null>(null);
 
   const [sendQr, setSendQr] = useState<SendQrSession | null>(null);
@@ -138,7 +140,7 @@ export function App() {
   const lastSavedRef = useRef<AppSettings | null>(null);
   const stagedRef = useRef<StagedSelectionInfo | null>(null);
   stagedRef.current = stagedSelection;
-  const activeOutboundRef = useRef<{ transferId: string } | null>(null);
+  const activeOutboundRef = useRef<{ transferId: string; keepStaged?: boolean } | null>(null);
   activeOutboundRef.current = activeOutbound;
   // Transfer ids that already finished/failed (guards the invoke-vs-event race).
   const finishedIdsRef = useRef<Set<string>>(new Set());
@@ -388,9 +390,9 @@ export function App() {
             const doneId = ev.completed.transferId;
             markFinished(doneId);
             if (activeOutboundRef.current?.transferId === doneId) {
+              if (!activeOutboundRef.current.keepStaged) setStagedSelection(null);
               activeOutboundRef.current = null;
               setActiveOutbound(null);
-              setStagedSelection(null);
             }
             notify(
               `Sent ${formatBytes(ev.completed.totalBytes)} (${formatSpeed(
@@ -414,6 +416,7 @@ export function App() {
               activeOutboundRef.current = null;
             }
             setActiveOutbound((prev) => (prev && prev.transferId === ev.transfer_id ? null : prev));
+            api.getHistory().then(setHistory).catch(() => {});
           }
           notify(ev.error, !isCancelMessage(ev.error));
           break;
@@ -709,6 +712,45 @@ export function App() {
     }
   };
 
+  const resendingRef = useRef(false);
+  const handleResend = async (entry: HistoryEntry) => {
+    if (resendingRef.current || activeOutboundRef.current) {
+      notify("Wait for the current transfer to finish first");
+      return;
+    }
+    resendingRef.current = true;
+    try {
+      const res = await api.resendTransfer(entry.id);
+      if (res.status === "sent" && res.transferId) {
+        const tid = res.transferId;
+        setActiveTab("send");
+        if (finishedIdsRef.current.has(tid)) return;
+        setActiveOutbound({
+          transferId: tid,
+          deviceName: res.deviceName,
+          speedHistory: [],
+          keepStaged: true,
+        });
+        return;
+      }
+      if (res.text) setPrefillText({ text: res.text, nonce: Date.now() });
+      if (res.paths.length > 0) {
+        // Replace the selection: adding to it would send unrelated files along. An older text
+        // would otherwise reopen the text composer in front of the files.
+        setPrefillText(null);
+        const info = await api.inspectSelection(res.paths);
+        stagedRef.current = info;
+        setStagedSelection(info);
+      }
+      setActiveTab("send");
+      notify(res.message);
+    } catch (err) {
+      notify(String(err), true);
+    } finally {
+      resendingRef.current = false;
+    }
+  };
+
   const handleQuickSendClipboard = useCallback(
     async (deviceId?: string) => {
       try {
@@ -890,6 +932,7 @@ export function App() {
       onOpenReceiveQr={() => setReceiveQrModal(true)}
       onClearReceiveQr={handleClearReceiveQr}
       onClearHistory={handleClearHistory}
+      onResend={handleResend}
       onOpenFullWindow={handleOpenFullWindow}
       onHidePopover={() => {
         if (isTauri()) {
@@ -975,6 +1018,7 @@ export function App() {
             platform={platform}
             history={history}
             onClearHistory={handleClearHistory}
+            onResend={handleResend}
             onNotify={notify}
           />
         )}

@@ -16,6 +16,7 @@ import {
   Maximize2,
   QrCode,
   RefreshCw,
+  RotateCw,
   Settings,
   ShieldCheck,
   Smartphone,
@@ -111,6 +112,7 @@ interface MenuBarPopoverProps {
   onOpenReceiveQr: () => void;
   onClearReceiveQr: () => void;
   onClearHistory: () => Promise<void>;
+  onResend: (entry: HistoryEntry) => Promise<void>;
   onOpenFullWindow: () => void;
   onHidePopover: () => void;
   onNotify: (msg: string, isError?: boolean, extra?: { durationMs?: number }) => void;
@@ -151,6 +153,7 @@ export function MenuBarPopover({
   onOpenReceiveQr,
   onClearReceiveQr,
   onClearHistory,
+  onResend,
   onOpenFullWindow,
   onHidePopover,
   onNotify,
@@ -1262,12 +1265,29 @@ export function MenuBarPopover({
                             )}
                           </div>
                           <div className="text-[11px] text-[var(--text-tertiary)] truncate tabular-nums">
-                            {h.deviceName} · {formatBytes(h.totalBytes)} · {formatRelativeTime(h.timestamp)}
+                            {h.error ? (
+                              <span className="text-[var(--red)]" title={h.error}>
+                                Not sent
+                              </span>
+                            ) : (
+                              formatBytes(h.totalBytes)
+                            )}{" "}
+                            · {h.deviceName} · {formatRelativeTime(h.timestamp)}
                           </div>
                         </div>
                       </div>
 
                       <div className="flex items-center gap-0.5 shrink-0">
+                        {h.direction === "outbound" && (
+                          <button
+                            onClick={() => onResend(h)}
+                            className={`cu-icon-btn ${h.error ? "!text-[var(--accent)]" : ""}`}
+                            title={h.error ? "Retry" : "Send again"}
+                            aria-label={h.error ? "Retry" : "Send again"}
+                          >
+                            <RotateCw className="w-3.5 h-3.5" strokeWidth={1.75} />
+                          </button>
+                        )}
                         {h.textContent && (
                           <button
                             onClick={() => handleCopyText(h.id, h.textContent!)}

@@ -187,6 +187,16 @@ impl QuickShareManager {
         self.mdns.peers()
     }
 
+    /// A nearby device, or one that dropped out of discovery only moments ago.
+    pub fn find_device(&self, id: &str) -> Option<RemoteDeviceInfo> {
+        self.mdns.get_peer(id)
+    }
+
+    /// Ids of the outgoing transfers that are still running.
+    pub async fn active_outbound(&self) -> HashSet<String> {
+        self.outbound_cancels.lock().await.keys().cloned().collect()
+    }
+
     pub fn config(&self) -> ManagerConfig {
         self.state.read().unwrap().config.clone()
     }
@@ -307,7 +317,14 @@ impl QuickShareManager {
         Ok(())
     }
 
-    pub async fn send_files(&self, device_id: &str, paths: Vec<PathBuf>) -> Result<String> {
+    /// The caller picks `transfer_id`, so it can note what is being sent before the first event
+    /// about this transfer (a send can fail right after it starts).
+    pub async fn send_files(
+        &self,
+        transfer_id: String,
+        device_id: &str,
+        paths: Vec<PathBuf>,
+    ) -> Result<()> {
         let target = self
             .mdns
             .get_peer(device_id)
@@ -315,7 +332,7 @@ impl QuickShareManager {
                 warn!("send_files: peer {device_id} not in discovery cache (or grace period expired)");
                 QspError::DeviceUnavailable
             })?;
-        self.send_files_to_device(target, paths).await
+        self.start_files(transfer_id, target, paths).await
     }
 
     pub async fn send_files_to_device(
@@ -323,19 +340,33 @@ impl QuickShareManager {
         target: RemoteDeviceInfo,
         paths: Vec<PathBuf>,
     ) -> Result<String> {
+        let transfer_id = Uuid::new_v4().to_string();
+        self.start_files(transfer_id.clone(), target, paths).await?;
+        Ok(transfer_id)
+    }
+
+    async fn start_files(
+        &self,
+        transfer_id: String,
+        target: RemoteDeviceInfo,
+        paths: Vec<PathBuf>,
+    ) -> Result<()> {
         let summary = tokio::task::spawn_blocking(move || expand_selection(&paths))
             .await
             .map_err(|e| QspError::Invalid(format!("Could not read the selected files: {e}")))??;
-        self.spawn_outbound(target, OutboundPayload::Files(summary.files))
-            .await
+        self.spawn_outbound(transfer_id, target, OutboundPayload::Files(summary.files))
+            .await;
+        Ok(())
     }
 
+    /// See `send_files` for `transfer_id`.
     pub async fn send_text(
         &self,
+        transfer_id: String,
         device_id: &str,
         content: String,
         kind: TextKind,
-    ) -> Result<String> {
+    ) -> Result<()> {
         let target = self
             .mdns
             .get_peer(device_id)
@@ -343,7 +374,7 @@ impl QuickShareManager {
                 warn!("send_text: peer {device_id} not in discovery cache (or grace period expired)");
                 QspError::DeviceUnavailable
             })?;
-        self.send_text_to_device(target, content, kind).await
+        self.start_text(transfer_id, target, content, kind).await
     }
 
     pub async fn send_text_to_device(
@@ -352,6 +383,19 @@ impl QuickShareManager {
         content: String,
         kind: TextKind,
     ) -> Result<String> {
+        let transfer_id = Uuid::new_v4().to_string();
+        self.start_text(transfer_id.clone(), target, content, kind)
+            .await?;
+        Ok(transfer_id)
+    }
+
+    async fn start_text(
+        &self,
+        transfer_id: String,
+        target: RemoteDeviceInfo,
+        content: String,
+        kind: TextKind,
+    ) -> Result<()> {
         if content.is_empty() {
             return Err(QspError::Invalid("There is no text to send.".into()));
         }
@@ -364,6 +408,7 @@ impl QuickShareManager {
             "Shared text".to_string()
         };
         self.spawn_outbound(
+            transfer_id,
             target,
             OutboundPayload::Text {
                 content,
@@ -371,15 +416,16 @@ impl QuickShareManager {
                 title,
             },
         )
-        .await
+        .await;
+        Ok(())
     }
 
     async fn spawn_outbound(
         &self,
+        transfer_id: String,
         target: RemoteDeviceInfo,
         payload: OutboundPayload,
-    ) -> Result<String> {
-        let transfer_id = Uuid::new_v4().to_string();
+    ) {
         let (device_name, qr_sender) = {
             let g = self.state.read().unwrap();
             (g.config.device_name.clone(), g.send_qr.clone())
@@ -392,7 +438,7 @@ impl QuickShareManager {
             .insert(transfer_id.clone(), cancel_tx);
 
         let cancels = Arc::clone(&self.outbound_cancels);
-        let tid = transfer_id.clone();
+        let tid = transfer_id;
         let ev = self.event_tx.clone();
         tokio::spawn(async move {
             let res = run_outbound_session(
@@ -411,8 +457,6 @@ impl QuickShareManager {
                 info!("Outbound session {tid} ended: {e}");
             }
         });
-
-        Ok(transfer_id)
     }
 
     pub async fn cancel_outbound(&self, transfer_id: &str) -> Result<()> {

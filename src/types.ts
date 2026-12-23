@@ -102,6 +102,18 @@ export interface HistoryEntry {
   durationMs: number;
   peerFingerprint?: string | null;
   timestamp: string;
+  /** Why a send failed; absent when it completed. */
+  error?: string | null;
+}
+
+export interface ResendResult {
+  /** "review": finish it on the Send screen, starting from `paths` or `text`. */
+  status: "sent" | "review";
+  transferId?: string | null;
+  deviceName: string;
+  paths: string[];
+  text?: string | null;
+  message: string;
 }
 
 export interface CompletionBanner {

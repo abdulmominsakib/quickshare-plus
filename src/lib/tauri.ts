@@ -10,6 +10,7 @@ import type {
   QspEvent,
   QuickClipboardResult,
   RemoteDeviceInfo,
+  ResendResult,
   SendQrSession,
   StagedSelectionInfo,
   TextKind,
@@ -209,6 +210,8 @@ export const api = {
     invoke<StagedSelectionInfo>("inspect_selection", { paths }),
   startSendFiles: (deviceId: string, paths: string[]) =>
     invoke<string>("start_send_files", { deviceId, paths }),
+  resendTransfer: (historyId: string) =>
+    invoke<ResendResult>("resend_transfer", { historyId }),
   startSendText: (deviceId: string, content: string, kind: TextKind) =>
     invoke<string>("start_send_text", { deviceId, content, kind }),
   quickSendClipboard: (deviceId?: string) =>
@@ -300,6 +303,19 @@ const mockDevices: RemoteDeviceInfo[] = [
 ];
 
 const mockHistory: HistoryEntry[] = [
+  {
+    id: "h0",
+    direction: "outbound",
+    deviceName: "Pixel 9 Pro",
+    deviceType: "phone",
+    fileNames: ["Holiday Photos"],
+    savedPaths: [],
+    totalBytes: 0,
+    averageBps: 0,
+    durationMs: 0,
+    timestamp: new Date(Date.now() - 90_000).toISOString(),
+    error: "The other device closed the connection.",
+  },
   {
     id: "h1",
     direction: "inbound",
@@ -419,6 +435,14 @@ function mockInvoke<T>(cmd: string, args?: Record<string, unknown>): T {
       ] as T;
     case "update_settings":
       return (args?.settings ?? mockSettings) as T;
+    case "resend_transfer":
+      return {
+        status: "review",
+        deviceName: "Pixel 9 Pro",
+        paths: [],
+        text: null,
+        message: "Pixel 9 Pro isn't nearby. Open Quick Share on it, or choose another device.",
+      } satisfies ResendResult as T;
     case "quick_send_clipboard":
       return {
         status: "sent",

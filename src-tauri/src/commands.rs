@@ -5,7 +5,7 @@ use chrono::Utc;
 use qsp_core::safety::expand_selection;
 use qsp_core::usb::{self, UsbEntry, UsbScanResult, UsbTransferResult};
 use qsp_core::{
-    DeviceType, DoctorReport, QrPairingResult, RemoteDeviceInfo, SendQrSession, TextKind,
+    DeviceType, DoctorReport, QrPairingResult, QspError, RemoteDeviceInfo, SendQrSession, TextKind,
     TrustedDevice, VisibilityMode,
 };
 use serde::{Deserialize, Serialize};
@@ -17,7 +17,8 @@ use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
 use crate::state::{
-    AppSettings, AppState, AppStateSnapshot, HistoryEntry, MutexExt, RwLockExt, TrayActivityState,
+    find_resend_target, AppSettings, AppState, AppStateSnapshot, HistoryEntry, MutexExt,
+    OutboundRecord, RwLockExt, TrayActivityState,
 };
 
 /// Windows reports AltGr as Ctrl+Alt, so a Ctrl+Alt shortcut would fire while typing
@@ -199,11 +200,7 @@ pub async fn trigger_quick_send_clipboard(
         label: "Sending clip…".into(),
     });
 
-    match state
-        .manager
-        .send_text(&target.id, payload_text.clone(), kind)
-        .await
-    {
+    match send_text_recorded(&state, target.clone(), payload_text.clone(), kind, None).await {
         Ok(tid) => {
             state.quick_clip_ids.lock_safe().insert(tid.clone());
             let updated_settings = {
@@ -475,6 +472,162 @@ pub async fn inspect_selection(paths: Vec<PathBuf>) -> Result<StagedSelectionInf
     })
 }
 
+fn find_peer(state: &AppState, device_id: &str) -> qsp_core::Result<RemoteDeviceInfo> {
+    state
+        .manager
+        .find_device(device_id)
+        .ok_or(QspError::DeviceUnavailable)
+}
+
+/// Start sending files, and remember what is sent so it can be retried from the history.
+async fn send_files_recorded(
+    state: &AppState,
+    device: RemoteDeviceInfo,
+    paths: Vec<PathBuf>,
+    resend_of: Option<String>,
+) -> qsp_core::Result<String> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let device_id = device.id.clone();
+    let record = OutboundRecord {
+        device,
+        source_paths: paths.clone(),
+        text: None,
+        resend_of,
+    };
+    state.outbound.lock_safe().insert(id.clone(), record);
+    let res = state.manager.send_files(id.clone(), &device_id, paths).await;
+    if res.is_err() {
+        state.outbound.lock_safe().remove(&id);
+    }
+    res.map(|()| id)
+}
+
+/// Like `send_files_recorded`, for text and links.
+async fn send_text_recorded(
+    state: &AppState,
+    device: RemoteDeviceInfo,
+    content: String,
+    kind: TextKind,
+    resend_of: Option<String>,
+) -> qsp_core::Result<String> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let device_id = device.id.clone();
+    let record = OutboundRecord {
+        device,
+        source_paths: Vec::new(),
+        text: Some((content.clone(), kind)),
+        resend_of,
+    };
+    state.outbound.lock_safe().insert(id.clone(), record);
+    let res = state.manager.send_text(id.clone(), &device_id, content, kind).await;
+    if res.is_err() {
+        state.outbound.lock_safe().remove(&id);
+    }
+    res.map(|()| id)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResendResult {
+    /// "sent", or "review" when the user has to finish it on the Send screen.
+    pub status: String,
+    pub transfer_id: Option<String>,
+    pub device_name: String,
+    /// For "review": what is left to send.
+    pub paths: Vec<PathBuf>,
+    pub text: Option<String>,
+    pub message: String,
+}
+
+/// Send a history entry again: a failed send, or one that worked and is wanted once more.
+#[tauri::command]
+pub async fn resend_transfer(
+    state: State<'_, AppState>,
+    history_id: String,
+) -> Result<ResendResult, String> {
+    let entry = state
+        .history
+        .read_safe()
+        .iter()
+        .find(|h| h.id == history_id && h.direction == "outbound")
+        .cloned()
+        .ok_or("This transfer is no longer in your history.")?;
+    if state
+        .outbound
+        .lock_safe()
+        .values()
+        .any(|r| r.resend_of.as_ref() == Some(&history_id))
+    {
+        return Err("This is already being sent.".into());
+    }
+
+    let wanted = entry.resend_paths().to_vec();
+    let wanted_count = wanted.len();
+    let paths: Vec<PathBuf> = tokio::task::spawn_blocking(move || {
+        wanted.into_iter().filter(|p| p.exists()).collect()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let missing = wanted_count - paths.len();
+    if entry.text_content.is_none() && paths.is_empty() {
+        return Err("The files have been moved or deleted, so they can't be sent again.".into());
+    }
+
+    let peers = state.manager.discovered_devices();
+    let review = |message: String| ResendResult {
+        status: "review".into(),
+        transfer_id: None,
+        device_name: entry.device_name.clone(),
+        paths: paths.clone(),
+        text: entry.text_content.clone(),
+        message,
+    };
+    if missing > 0 {
+        // Never quietly send less than last time.
+        return Ok(review(format!(
+            "{missing} of {wanted_count} items have been moved or deleted. Check the rest before sending."
+        )));
+    }
+    let target = entry
+        .device_id
+        .as_deref()
+        .and_then(|id| state.manager.find_device(id))
+        .or_else(|| find_resend_target(&entry, &peers).cloned());
+    let Some(target) = target else {
+        let _ = state.manager.refresh_advertising();
+        return Ok(review(format!(
+            "{} isn't nearby. Open Quick Share on it, or choose another device.",
+            entry.device_name
+        )));
+    };
+
+    state.set_tray_state(TrayActivityState::Discovering {
+        label: "Connecting…".into(),
+    });
+    let device_name = target.name.clone();
+    let res = match entry.text_content.clone() {
+        Some(text) => {
+            let kind = entry.text_kind.unwrap_or(TextKind::Plain);
+            send_text_recorded(&state, target, text, kind, Some(history_id)).await
+        }
+        None => send_files_recorded(&state, target, paths.clone(), Some(history_id)).await,
+    };
+    match res {
+        Ok(id) => Ok(ResendResult {
+            status: "sent".into(),
+            transfer_id: Some(id),
+            message: format!("Sending to {device_name}"),
+            device_name,
+            paths: Vec::new(),
+            text: None,
+        }),
+        Err(e) => {
+            state.set_tray_state(TrayActivityState::Idle);
+            Err(e.user_message())
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn start_send_files(
     state: State<'_, AppState>,
@@ -484,11 +637,11 @@ pub async fn start_send_files(
     state.set_tray_state(TrayActivityState::Discovering {
         label: "Connecting…".into(),
     });
-    let res = state
-        .manager
-        .send_files(&device_id, paths)
-        .await
-        .map_err(|e| e.user_message());
+    let res = match find_peer(&state, &device_id) {
+        Ok(peer) => send_files_recorded(&state, peer, paths, None).await,
+        Err(e) => Err(e),
+    }
+    .map_err(|e| e.user_message());
     if res.is_err() {
         let paused = state.settings.read_safe().visibility == VisibilityMode::Paused;
         state.set_tray_state(if paused {
@@ -511,11 +664,11 @@ pub async fn start_send_text(
     state.set_tray_state(TrayActivityState::Discovering {
         label: "Sending…".into(),
     });
-    let res = state
-        .manager
-        .send_text(&device_id, content, kind)
-        .await
-        .map_err(|e| e.user_message());
+    let res = match find_peer(&state, &device_id) {
+        Ok(peer) => send_text_recorded(&state, peer, content, kind, None).await,
+        Err(e) => Err(e),
+    }
+    .map_err(|e| e.user_message());
     if res.is_ok() {
         let updated_settings = {
             let mut s = state.settings.write_safe();
@@ -1015,6 +1168,9 @@ pub async fn usb_pull_files(
         duration_ms: res.duration_ms,
         peer_fingerprint: Some(format!("usb:{serial}")),
         timestamp: Utc::now().to_rfc3339(),
+        error: None,
+        source_paths: Vec::new(),
+        device_id: None,
     });
     Ok(res)
 }
@@ -1061,6 +1217,9 @@ pub async fn usb_push_files(
         duration_ms: res.duration_ms,
         peer_fingerprint: Some(format!("usb:{serial}")),
         timestamp: Utc::now().to_rfc3339(),
+        error: None,
+        source_paths: Vec::new(),
+        device_id: None,
     });
     Ok(res)
 }

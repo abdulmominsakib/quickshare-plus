@@ -51,6 +51,14 @@ pub fn flash_tray(handle: &AppHandle, ok: bool, label: &str) {
     });
 }
 
+/// Persist off the event task: history can hold hundreds of entries.
+fn save_history_soon(handle: &AppHandle) {
+    let handle = handle.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        handle.state::<AppState>().save_history();
+    });
+}
+
 pub async fn run(handle: AppHandle, mut rx: Receiver<QspEvent>) {
     loop {
         match rx.recv().await {
@@ -64,6 +72,10 @@ pub async fn run(handle: AppHandle, mut rx: Receiver<QspEvent>) {
                     a.last_active = None;
                     a.busy = None;
                 });
+                // Forget sends whose end we missed, but keep the ones still running retryable.
+                let st = handle.state::<AppState>();
+                let active = st.manager.active_outbound().await;
+                st.outbound.lock_safe().retain(|id, _| active.contains(id));
             }
             Err(RecvError::Closed) => break,
         }
@@ -170,12 +182,15 @@ fn handle_event(handle: &AppHandle, ev: &mut QspEvent) {
                 }
                 a.busy = None;
             });
-            // Persist off the event task: history can hold hundreds of entries.
-            st.push_history_mem(HistoryEntry::from(&*completed));
-            let persist = handle.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                persist.state::<AppState>().save_history();
+            let mut entry = HistoryEntry::from(&*completed);
+            let record = st.outbound.lock_safe().remove(&id);
+            let resend_of = record.and_then(|r| {
+                entry.source_paths = r.source_paths;
+                entry.device_id = Some(r.device.id);
+                r.resend_of
             });
+            st.push_send_history_mem(entry, resend_of.as_deref());
+            save_history_soon(handle);
 
             let quick_clip = st.quick_clip_ids.lock_safe().remove(&id);
             let sound = if completed.auto_copied || quick_clip {
@@ -224,6 +239,12 @@ fn handle_event(handle: &AppHandle, ev: &mut QspEvent) {
                 a.busy = None;
             });
             st.quick_clip_ids.lock_safe().remove(&id);
+            if let Some(record) = st.outbound.lock_safe().remove(&id) {
+                let resend_of = record.resend_of.clone();
+                let entry = HistoryEntry::failed_send(id, record, error.clone());
+                st.push_send_history_mem(entry, resend_of.as_deref());
+                save_history_soon(handle);
+            }
             // A request that popped the popover open passively and then went away
             // (sender canceled / timed out) shouldn't leave the popover stranded on screen.
             if !st.has_pending_incoming() && st.popover_passive.swap(false, Ordering::SeqCst) {
