@@ -95,7 +95,7 @@
 ### Requirements
 
 - **macOS 13.0 (Ventura)** or later
-- **Apple Silicon** (`aarch64`)
+- **Apple Silicon** (`aarch64`) for the released downloads. Intel Macs can [build from source](#creating-a-macos-release-build).
 - *(Optional)* `adb` for the Android USB storage browser:
   ```bash
   brew install android-platform-tools
@@ -143,6 +143,14 @@ pnpm build
 ```bash
 # Build local .app and .dmg bundles
 pnpm tauri build --bundles app,dmg
+```
+
+To build the app together with its Share Extension for a specific processor:
+
+```bash
+pnpm build:mac arm64       # Apple Silicon
+pnpm build:mac intel       # Intel
+pnpm build:mac universal   # both in one app
 ```
 
 ## License
