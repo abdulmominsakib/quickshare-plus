@@ -167,6 +167,7 @@ async fn test_e2e_loopback_multifile_and_25mb_throughput() {
         trusted_fingerprints: HashSet::new(),
         auto_accept_trusted: false,
         auto_accept_qr: false,
+        ..Default::default()
     })
     .await
     .expect("start receiver");
@@ -179,6 +180,7 @@ async fn test_e2e_loopback_multifile_and_25mb_throughput() {
         trusted_fingerprints: HashSet::new(),
         auto_accept_trusted: false,
         auto_accept_qr: false,
+        ..Default::default()
     })
     .await
     .expect("start sender");
@@ -304,6 +306,7 @@ async fn test_e2e_loopback_native_url_and_qr_auto_accept() {
         trusted_fingerprints: HashSet::new(),
         auto_accept_trusted: true,
         auto_accept_qr: true,
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -316,6 +319,7 @@ async fn test_e2e_loopback_native_url_and_qr_auto_accept() {
         trusted_fingerprints: HashSet::new(),
         auto_accept_trusted: false,
         auto_accept_qr: false,
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -378,6 +382,7 @@ async fn test_e2e_rejected_transfer_cleans_up_partials() {
         trusted_fingerprints: HashSet::new(),
         auto_accept_trusted: false,
         auto_accept_qr: false,
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -390,6 +395,7 @@ async fn test_e2e_rejected_transfer_cleans_up_partials() {
         trusted_fingerprints: HashSet::new(),
         auto_accept_trusted: false,
         auto_accept_qr: false,
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -671,6 +677,7 @@ async fn test_text_send_succeeds_when_peer_closes_right_after_ack() {
         trusted_fingerprints: HashSet::new(),
         auto_accept_trusted: false,
         auto_accept_qr: false,
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -783,6 +790,7 @@ async fn test_e2e_trusted_device_auto_accepts_across_sessions() {
         trusted_fingerprints: HashSet::new(),
         auto_accept_trusted: true,
         auto_accept_qr: true,
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -795,6 +803,7 @@ async fn test_e2e_trusted_device_auto_accepts_across_sessions() {
         trusted_fingerprints: HashSet::new(),
         auto_accept_trusted: false,
         auto_accept_qr: false,
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -890,6 +899,7 @@ async fn test_e2e_trusted_only_visibility_accepts_trusted_and_rejects_untrusted(
         trusted_fingerprints: HashSet::from([trusted_fp.clone()]),
         auto_accept_trusted: true,
         auto_accept_qr: true,
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -902,6 +912,7 @@ async fn test_e2e_trusted_only_visibility_accepts_trusted_and_rejects_untrusted(
         trusted_fingerprints: HashSet::new(),
         auto_accept_trusted: false,
         auto_accept_qr: false,
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -914,6 +925,7 @@ async fn test_e2e_trusted_only_visibility_accepts_trusted_and_rejects_untrusted(
         trusted_fingerprints: HashSet::new(),
         auto_accept_trusted: false,
         auto_accept_qr: false,
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -1029,6 +1041,7 @@ async fn test_e2e_anonymous_peer_stays_ecdh_and_untrusted() {
         trusted_fingerprints: HashSet::new(),
         auto_accept_trusted: true,
         auto_accept_qr: true,
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -1204,6 +1217,7 @@ async fn start_test_manager(name: &str, dir: PathBuf, vis: VisibilityMode) -> Qu
         trusted_fingerprints: HashSet::new(),
         auto_accept_trusted: false,
         auto_accept_qr: false,
+        ..Default::default()
     })
     .await
     .expect("start manager")
@@ -1304,4 +1318,58 @@ async fn test_receiving_many_files_keeps_few_files_open() {
     receiver.shutdown();
     let _ = std::fs::remove_dir_all(&recv_dir);
     let _ = std::fs::remove_dir_all(src.parent().unwrap());
+}
+
+#[tokio::test]
+async fn test_receive_rules_sort_files_and_contain_a_hostile_device_name() {
+    let base = temp_dir("rules");
+    let recv_dir = base.join("rx");
+    let src = base.join("tx");
+    std::fs::create_dir_all(src.join("Trip")).unwrap();
+    std::fs::write(src.join("a.jpg"), b"jpg").unwrap();
+    std::fs::write(src.join("b.zip"), b"zip").unwrap();
+    std::fs::write(src.join("Trip/c.jpg"), b"trip").unwrap();
+
+    let receiver = start_test_manager("Rx", recv_dir.clone(), VisibilityMode::Everyone).await;
+    receiver.set_receive_rules(qsp_core::ReceiveRules {
+        sort_by_type: true,
+        trusted_device_folders: true,
+    });
+    let sender = start_test_manager("../../evil", base.join("dl"), VisibilityMode::Paused).await;
+    let mut events = receiver.subscribe();
+    let roots = vec![src.join("a.jpg"), src.join("b.zip"), src.join("Trip")];
+
+    // First from an unknown device, then again once it is trusted.
+    for folder in ["", ".._.._evil"] {
+        sender
+            .send_files_to_device(loopback_target(receiver.listen_port()), roots.clone())
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(20), async {
+            loop {
+                match events.recv().await.unwrap() {
+                    QspEvent::IncomingRequest { request } => {
+                        receiver.set_trust_policy(
+                            HashSet::from([request.peer_fingerprint.clone()]),
+                            true,
+                            true,
+                        );
+                        receiver.respond_consent(&request.transfer_id, true).await.unwrap();
+                    }
+                    QspEvent::TransferCompleted { .. } => break,
+                    QspEvent::TransferFailed { error, .. } => panic!("rx failed: {error}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("transfer finishes");
+        let dir = recv_dir.join(folder);
+        assert_eq!(std::fs::read(dir.join("Photos/a.jpg")).unwrap(), b"jpg");
+        assert_eq!(std::fs::read(dir.join("b.zip")).unwrap(), b"zip");
+        assert_eq!(std::fs::read(dir.join("Trip/c.jpg")).unwrap(), b"trip");
+    }
+    sender.shutdown();
+    receiver.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
 }

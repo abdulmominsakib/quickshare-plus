@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 #[cfg(target_os = "macos")]
 use std::time::Duration;
 
+use qsp_core::safety::media_kind;
 use qsp_core::{CompletedTransfer, DeviceType, TextKind};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, Monitor, PhysicalPosition, Position};
@@ -39,26 +40,8 @@ pub struct CompletionBanner {
     pub item_count: usize,
 }
 
-pub(crate) fn classify_ext(path: &Path) -> &'static str {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase());
-    match ext.as_deref() {
-        Some(
-            "jpg" | "jpeg" | "png" | "heic" | "heif" | "webp" | "gif" | "bmp" | "tif" | "tiff"
-            | "avif" | "dng" | "raw" | "cr2" | "nef" | "arw",
-        ) => "photo",
-        Some("mp4" | "mov" | "m4v" | "mkv" | "webm" | "avi" | "3gp") => "video",
-        Some("mp3" | "m4a" | "wav" | "flac" | "aac" | "ogg" | "opus") => "audio",
-        Some("pdf") => "pdf",
-        Some("zip" | "tar" | "gz" | "bz2" | "xz" | "7z" | "rar" | "dmg") => "archive",
-        _ => "file",
-    }
-}
-
 pub(crate) fn is_image_path(path: &Path) -> bool {
-    classify_ext(path) == "photo"
+    media_kind(path) == "photo"
 }
 
 pub fn build_banner(
@@ -68,7 +51,7 @@ pub fn build_banner(
     let (title, subtitle, media_kind, item_count) = if !completed.saved_paths.is_empty() {
         let count = completed.saved_paths.len();
         let first = &completed.saved_paths[0];
-        let first_kind = classify_ext(first);
+        let first_kind = media_kind(first);
         let subtitle = if count == 1 {
             match first_kind {
                 "photo" => format!("Received a photo from {}", completed.device_name),
@@ -86,7 +69,7 @@ pub fn build_banner(
             let all_same = completed
                 .saved_paths
                 .iter()
-                .all(|p| classify_ext(p) == first_kind);
+                .all(|p| media_kind(p) == first_kind);
             if all_same && first_kind == "photo" {
                 format!("Received {count} photos from {}", completed.device_name)
             } else if all_same && first_kind == "video" {
@@ -158,7 +141,7 @@ fn generate_thumbnail_data_url(path: &Path) -> Option<String> {
         return None;
     }
 
-    let kind = classify_ext(path);
+    let kind = media_kind(path);
     if !matches!(kind, "photo" | "video" | "pdf") {
         return None;
     }
@@ -244,7 +227,7 @@ fn generate_thumbnail_data_url(path: &Path) -> Option<String> {
         return None;
     }
 
-    let kind = classify_ext(path);
+    let kind = media_kind(path);
     if !matches!(kind, "photo" | "video" | "pdf") {
         return None;
     }
@@ -499,15 +482,15 @@ mod tests {
     }
 
     #[test]
-    fn classify_ext_detects_media_types() {
-        assert_eq!(classify_ext(Path::new("/a/photo.HEIC")), "photo");
-        assert_eq!(classify_ext(Path::new("/a/raw.dng")), "photo");
-        assert_eq!(classify_ext(Path::new("/a/clip.MOV")), "video");
-        assert_eq!(classify_ext(Path::new("/a/song.flac")), "audio");
-        assert_eq!(classify_ext(Path::new("/a/doc.pdf")), "pdf");
-        assert_eq!(classify_ext(Path::new("/a/pack.zip")), "archive");
-        assert_eq!(classify_ext(Path::new("/a/notes.txt")), "file");
-        assert_eq!(classify_ext(Path::new("/a/noext")), "file");
+    fn media_kind_detects_media_types() {
+        assert_eq!(media_kind(Path::new("/a/photo.HEIC")), "photo");
+        assert_eq!(media_kind(Path::new("/a/raw.dng")), "photo");
+        assert_eq!(media_kind(Path::new("/a/clip.MOV")), "video");
+        assert_eq!(media_kind(Path::new("/a/song.flac")), "audio");
+        assert_eq!(media_kind(Path::new("/a/doc.pdf")), "pdf");
+        assert_eq!(media_kind(Path::new("/a/pack.zip")), "archive");
+        assert_eq!(media_kind(Path::new("/a/notes.txt")), "file");
+        assert_eq!(media_kind(Path::new("/a/noext")), "file");
         assert!(is_image_path(Path::new("/a/img.jpg")));
         assert!(!is_image_path(Path::new("/a/vid.mp4")));
     }

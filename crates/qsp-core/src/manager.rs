@@ -15,7 +15,7 @@ use crate::inbound::{run_inbound_session, InboundConfig, InboundConsentHandle};
 use crate::mdns::MdnsService;
 use crate::outbound::{run_outbound_session, OutboundPayload};
 use crate::qr::{QuickShareQrCode, QuickShareQrSender};
-use crate::safety::{available_disk_bytes, cleanup_abandoned_partials, expand_selection};
+use crate::safety::{ReceiveRules, available_disk_bytes, cleanup_abandoned_partials, expand_selection};
 use crate::types::{
     DoctorCheck, DoctorReport, QrPairingResult, QspEvent, RemoteDeviceInfo, SendQrSession,
     TextKind, VisibilityMode,
@@ -33,6 +33,7 @@ pub struct ManagerConfig {
     pub trusted_fingerprints: HashSet<String>,
     pub auto_accept_trusted: bool,
     pub auto_accept_qr: bool,
+    pub receive_rules: ReceiveRules,
 }
 
 impl Default for ManagerConfig {
@@ -61,6 +62,7 @@ impl Default for ManagerConfig {
             trusted_fingerprints: HashSet::new(),
             auto_accept_trusted: true,
             auto_accept_qr: true,
+            receive_rules: ReceiveRules::default(),
         }
     }
 }
@@ -132,6 +134,7 @@ impl QuickShareManager {
                                 auto_accept_trusted: g.config.auto_accept_trusted,
                                 auto_accept_qr: g.config.auto_accept_qr,
                                 active_qr: g.receive_qr.clone(),
+                                receive_rules: g.config.receive_rules,
                             }
                         };
                         if inbound_cfg.visibility == VisibilityMode::Paused {
@@ -243,6 +246,10 @@ impl QuickShareManager {
         g.config.trusted_fingerprints = trusted_fingerprints;
         g.config.auto_accept_trusted = auto_accept_trusted;
         g.config.auto_accept_qr = auto_accept_qr;
+    }
+
+    pub fn set_receive_rules(&self, rules: ReceiveRules) {
+        self.state.write().unwrap().config.receive_rules = rules;
     }
 
     pub fn refresh_advertising(&self) -> Result<()> {

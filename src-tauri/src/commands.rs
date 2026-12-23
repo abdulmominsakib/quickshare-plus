@@ -402,6 +402,7 @@ pub fn update_settings(
     };
     state.save_settings();
     state.sync_trust_to_manager();
+    state.manager.set_receive_rules(settings.receive_rules());
     state.recompute_tray();
     let _ = app.emit("qsp:settings-updated", &settings);
     Ok(settings)

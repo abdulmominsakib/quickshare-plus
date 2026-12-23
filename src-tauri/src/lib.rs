@@ -267,6 +267,7 @@ pub fn run() {
                 trusted_fingerprints: trusted_fps,
                 auto_accept_trusted: settings.auto_accept_trusted,
                 auto_accept_qr: settings.auto_accept_qr,
+                receive_rules: settings.receive_rules(),
             };
 
             let manager = match tauri::async_runtime::block_on(QuickShareManager::start(mgr_cfg)) {

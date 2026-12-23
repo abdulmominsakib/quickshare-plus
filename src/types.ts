@@ -144,6 +144,8 @@ export interface AppSettings {
   soundEnabled: boolean;
   showInDock: boolean;
   autoCheckUpdates: boolean;
+  sortByType: boolean;
+  trustedDeviceFolders: boolean;
   appearance: AppearanceMode;
   favoriteDeviceIds: string[];
   autoCopyClipboard: AutoCopyMode;

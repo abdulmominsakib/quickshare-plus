@@ -5,7 +5,7 @@ use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use chrono::Utc;
 use qsp_core::{
-    CompletedTransfer, DeviceType, ManagerConfig, QuickShareManager, RemoteDeviceInfo, TextKind,
+    CompletedTransfer, DeviceType, ManagerConfig, QuickShareManager, ReceiveRules, RemoteDeviceInfo, TextKind,
     TransferDirection, TrustedDevice, VisibilityMode,
 };
 use serde::{Deserialize, Serialize};
@@ -154,9 +154,22 @@ pub struct AppSettings {
     pub show_in_dock: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    /// Sort received files into Photos, Videos, Audio and Documents.
+    #[serde(default)]
+    pub sort_by_type: bool,
+    /// Save files from each trusted device in a folder with its name.
+    #[serde(default)]
+    pub trusted_device_folders: bool,
 }
 
 impl AppSettings {
+    pub fn receive_rules(&self) -> ReceiveRules {
+        ReceiveRules {
+            sort_by_type: self.sort_by_type,
+            trusted_device_folders: self.trusted_device_folders,
+        }
+    }
+
     /// Change visibility, remembering the mode to return to when resuming from a pause.
     pub fn set_visibility(&mut self, next: VisibilityMode) {
         if next != VisibilityMode::Paused {
@@ -197,6 +210,8 @@ impl Default for AppSettings {
             sound_enabled: true,
             show_in_dock: false,
             auto_check_updates: true,
+            sort_by_type: false,
+            trusted_device_folders: false,
         }
     }
 }

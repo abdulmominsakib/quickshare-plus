@@ -97,6 +97,8 @@ export function App() {
     soundEnabled: true,
     showInDock: false,
     autoCheckUpdates: true,
+    sortByType: false,
+    trustedDeviceFolders: false,
     appearance: queryTheme ?? "system",
     favoriteDeviceIds: [],
     autoCopyClipboard: "trusted_only",

@@ -275,6 +275,8 @@ const mockSettings: AppSettings = {
   soundEnabled: true,
   showInDock: false,
   autoCheckUpdates: true,
+  sortByType: false,
+  trustedDeviceFolders: false,
   appearance: "system",
   favoriteDeviceIds: ["pix9"],
   autoCopyClipboard: "trusted_only",

@@ -202,6 +202,23 @@ export function DoctorSettingsView({
                 <FolderOpen className="w-3.5 h-3.5" /> Choose...
               </button>
             </div>
+
+            <div className="border-t border-[var(--border-hairline)] pt-4">
+              <ToggleRow
+                title="Sort Files by Type"
+                subtitle="Put photos, videos, audio and documents in their own folders. Folders you receive stay together."
+                checked={settings.sortByType}
+                onChange={(v) => onSaveSettings({ ...settings, sortByType: v })}
+              />
+            </div>
+            <div className="border-t border-[var(--border-hairline)] pt-4">
+              <ToggleRow
+                title="Folder per Trusted Device"
+                subtitle="Save files from each trusted device in a folder with its name"
+                checked={settings.trustedDeviceFolders}
+                onChange={(v) => onSaveSettings({ ...settings, trustedDeviceFolders: v })}
+              />
+            </div>
           </div>
 
           {/* Appearance */}

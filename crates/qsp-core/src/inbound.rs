@@ -45,7 +45,7 @@ use crate::proto::sharing_nearby::{
 use crate::qr::QuickShareQrCode;
 use crate::safety::{
     commit_no_replace, create_dirs_inside_root, has_enough_disk_space, normalize_for_prefix,
-    safe_destination_path, temporary_part_path,
+    safe_destination_path, temporary_part_path, ReceiveRules,
 };
 use crate::types::{
     CompletedTransfer, DeviceType, IncomingFileMeta, IncomingTextMeta, QspEvent, RemoteDeviceInfo,
@@ -66,6 +66,7 @@ pub struct InboundConfig {
     pub auto_accept_trusted: bool,
     pub auto_accept_qr: bool,
     pub active_qr: Option<QuickShareQrCode>,
+    pub receive_rules: ReceiveRules,
 }
 
 struct PendingInboundFile {
@@ -471,6 +472,10 @@ where
             .unwrap_or_else(|_| config.download_dir.clone()),
     );
 
+    let is_trusted = config.trusted_fingerprints.contains(peer_fingerprint.as_str())
+        || stable_device_fp.is_some_and(|fp| config.trusted_fingerprints.contains(fp));
+    let trusted_device = is_trusted.then_some(remote_device.name.as_str());
+
     let mut files_map: HashMap<i64, PendingInboundFile> = HashMap::new();
     let mut files_meta_list: Vec<IncomingFileMeta> = Vec::new();
     let mut reserved_paths: HashSet<PathBuf> = HashSet::new();
@@ -494,7 +499,14 @@ where
                 return Err(QspError::Protocol("Malformed file metadata".into()));
             }
             let size_u64 = size as u64;
-            let dest = safe_destination_path(raw_name, &download_root, &reserved_paths);
+            let in_folder = raw_name.contains(['/', '\\']);
+            let dir = config.receive_rules.directory_for(
+                &download_root,
+                raw_name,
+                in_folder,
+                trusted_device,
+            );
+            let dest = safe_destination_path(raw_name, &dir, &reserved_paths);
             reserved_paths.insert(dest.clone());
             let temp = temporary_part_path(&dest);
             let mime = fm
@@ -559,8 +571,6 @@ where
         ));
     }
 
-    let is_trusted = config.trusted_fingerprints.contains(peer_fingerprint.as_str())
-        || stable_device_fp.is_some_and(|fp| config.trusted_fingerprints.contains(fp));
     if config.visibility == VisibilityMode::Paused {
         send_response(send_encrypted, SharingStatus::Reject).await?;
         return Err(QspError::ReceivingPaused);

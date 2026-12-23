@@ -228,6 +228,89 @@ fn is_taken(candidate: &Path, reserved: &HashSet<PathBuf>) -> bool {
     reserved.iter().any(|r| fold_key(r) == key)
 }
 
+/// What kind of file this is, going by its extension.
+pub fn media_kind(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some(
+            "jpg" | "jpeg" | "png" | "heic" | "heif" | "webp" | "gif" | "bmp" | "tif" | "tiff"
+            | "avif" | "dng" | "raw" | "cr2" | "nef" | "arw",
+        ) => "photo",
+        Some("mp4" | "mov" | "m4v" | "mkv" | "webm" | "avi" | "3gp") => "video",
+        Some("mp3" | "m4a" | "wav" | "flac" | "aac" | "ogg" | "opus") => "audio",
+        Some("pdf") => "pdf",
+        Some("zip" | "tar" | "gz" | "bz2" | "xz" | "7z" | "rar" | "dmg") => "archive",
+        _ => "file",
+    }
+}
+
+/// Optional sorting of received files into folders inside the download folder.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReceiveRules {
+    /// Photos, videos, audio and documents each get their own folder.
+    pub sort_by_type: bool,
+    /// Each trusted device gets a folder with its name.
+    pub trusted_device_folders: bool,
+}
+
+impl ReceiveRules {
+    /// The folder a received file belongs in: `root`, or a folder below it. `trusted_device` is
+    /// the sender's name if it is trusted. `in_folder` says the file is part of a sent folder,
+    /// which stays together instead of being sorted by type.
+    pub fn directory_for(
+        &self,
+        root: &Path,
+        name: &str,
+        in_folder: bool,
+        trusted_device: Option<&str>,
+    ) -> PathBuf {
+        let mut dir = root.to_path_buf();
+        if let Some(device) = trusted_device.filter(|_| self.trusted_device_folders) {
+            // The sender picks its own name, so it must stay a single folder name.
+            if let Some(folder) = sanitize_component(&device.replace(['/', '\\'], "_")) {
+                enter_folder(&mut dir, &folder);
+            }
+        }
+        if self.sort_by_type && !in_folder {
+            if let Some(folder) = type_folder(name) {
+                enter_folder(&mut dir, folder);
+            }
+        }
+        dir
+    }
+}
+
+/// Step into a rule folder, unless something else already has that name (a file, or a link we
+/// would refuse to follow). Then the file is saved one level up rather than not at all.
+fn enter_folder(dir: &mut PathBuf, folder: &str) {
+    let next = dir.join(folder);
+    match std::fs::symlink_metadata(&next) {
+        Ok(meta) if !meta.is_dir() => {}
+        _ => *dir = next,
+    }
+}
+
+fn type_folder(name: &str) -> Option<&'static str> {
+    let path = Path::new(name);
+    match media_kind(path) {
+        "photo" => return Some("Photos"),
+        "video" => return Some("Videos"),
+        "audio" => return Some("Audio"),
+        "pdf" => return Some("Documents"),
+        _ => {}
+    }
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp" | "rtf" | "txt"
+            | "md" | "csv" | "epub" | "pages" | "numbers" | "key"
+    )
+    .then_some("Documents")
+}
+
 /// Sanitize a sender-provided relative path (supporting folders) and prevent traversal outside `download_root`.
 /// Also deduplicates collisions against existing files on disk and `reserved` paths in the same transfer.
 pub fn safe_destination_path(
@@ -483,6 +566,34 @@ pub fn has_enough_disk_space(dir: &Path, required_bytes: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receive_rules_pick_a_folder_inside_the_root() {
+        let root = std::env::temp_dir().join(format!("qsp-rules-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let all = ReceiveRules { sort_by_type: true, trusted_device_folders: true };
+        let dir = |rules: ReceiveRules, name: &str, in_folder, device| {
+            rules
+                .directory_for(&root, name, in_folder, device)
+                .strip_prefix(&root)
+                .expect("stays inside the root")
+                .to_path_buf()
+        };
+
+        assert_eq!(dir(ReceiveRules::default(), "a.jpg", false, Some("Pixel")), Path::new(""));
+        assert_eq!(dir(all, "a.HEIC", false, None), Path::new("Photos"));
+        assert_eq!(dir(all, "a.mp4", false, Some("Pixel")), Path::new("Pixel/Videos"));
+        assert_eq!(dir(all, "a.docx", false, None), Path::new("Documents"));
+        assert_eq!(dir(all, "a.zip", false, None), Path::new(""));
+        assert_eq!(dir(all, "a.jpg", true, None), Path::new(""));
+        assert_eq!(dir(all, "a.zip", false, Some("../../etc")), Path::new(".._.._etc"));
+        assert_eq!(dir(all, "a.zip", false, Some("..")), Path::new(""));
+
+        // A file is in the way: save next to it instead of failing.
+        std::fs::write(root.join("Photos"), b"x").unwrap();
+        assert_eq!(dir(all, "a.jpg", false, None), Path::new(""));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn sanitize_guards_windows_reserved_names_and_trailing_chars() {
