@@ -2,7 +2,7 @@
 APP_DISPLAY_NAME = QuickShare Plus
 APP_BUNDLE_ID = com.quickshareplus.ios
 MARKETING_VERSION = 0.1.0
-CURRENT_PROJECT_VERSION = 2
+CURRENT_PROJECT_VERSION = 3
 
 // Your signing team goes in Local.xcconfig (not committed): DEVELOPMENT_TEAM = XXXXXXXXXX
 #include? "Local.xcconfig"
