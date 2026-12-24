@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/qsp-core",
+    "crates/qsp-ios",
     "src-tauri",
 ]
 resolver = "2"

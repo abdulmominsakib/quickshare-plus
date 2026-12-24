@@ -3847,6 +3847,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "qsp-ios"
+version = "1.7.0"
+dependencies = [
+ "qsp-core",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

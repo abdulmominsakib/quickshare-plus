@@ -1280,7 +1280,7 @@ pub fn rand_id() -> i64 {
 }
 
 pub(crate) fn local_os_type() -> OsType {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         OsType::Apple
     }
@@ -1288,7 +1288,7 @@ pub(crate) fn local_os_type() -> OsType {
     {
         OsType::Windows
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
     {
         OsType::Linux
     }

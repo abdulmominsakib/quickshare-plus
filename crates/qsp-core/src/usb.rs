@@ -163,6 +163,7 @@ pub fn find_adb_binary() -> Option<PathBuf> {
 }
 
 const ADB_TIMEOUT: Duration = Duration::from_secs(8);
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Large folders take a while to delete.
 const DELETE_TIMEOUT: Duration = Duration::from_secs(60 * 5);
