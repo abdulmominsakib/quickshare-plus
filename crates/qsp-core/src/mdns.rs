@@ -19,24 +19,37 @@ const PEER_GRACE: Duration = Duration::from_secs(60);
 
 type RecentMap = Arc<RwLock<HashMap<String, (RemoteDeviceInfo, Instant)>>>;
 
+/// What has to be published over mDNS for other devices to find this one.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Advertisement {
+    pub instance_name: String,
+    pub txt_n: String,
+    pub port: u16,
+}
+
 pub struct MdnsService {
-    daemon: ServiceDaemon,
+    /// `None` when the host app does discovery itself. iOS needs that: a private mDNS stack
+    /// requires Apple's multicast entitlement there, the system Bonjour API does not.
+    daemon: Option<ServiceDaemon>,
+    device_type: DeviceType,
+    event_tx: broadcast::Sender<QspEvent>,
+    advertisement: RwLock<Option<Advertisement>>,
     self_endpoint_id: String,
     registered_fullname: RwLock<Option<String>>,
     peers: Arc<RwLock<HashMap<String, RemoteDeviceInfo>>>,
     recent_gone: RecentMap,
     qr_sender: Arc<RwLock<Option<Arc<QuickShareQrSender>>>>,
-    _browse_task: tokio::task::JoinHandle<()>,
+    _browse_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl MdnsService {
     pub fn start(
         self_endpoint_id: [u8; 4],
+        device_type: DeviceType,
+        external_discovery: bool,
         event_tx: broadcast::Sender<QspEvent>,
     ) -> Result<Self> {
-        let daemon = ServiceDaemon::new()
-            .map_err(|e| QspError::Invalid(format!("Could not start device discovery: {e}")))?;
-
         let self_id_str = String::from_utf8_lossy(&self_endpoint_id).into_owned();
         let peers: Arc<RwLock<HashMap<String, RemoteDeviceInfo>>> =
             Arc::new(RwLock::new(HashMap::new()));
@@ -44,6 +57,23 @@ impl MdnsService {
         let qr_sender: Arc<RwLock<Option<Arc<QuickShareQrSender>>>> =
             Arc::new(RwLock::new(None));
 
+        if external_discovery {
+            return Ok(Self {
+                daemon: None,
+                device_type,
+                event_tx,
+                advertisement: RwLock::new(None),
+                self_endpoint_id: self_id_str,
+                registered_fullname: RwLock::new(None),
+                peers,
+                recent_gone,
+                qr_sender,
+                _browse_task: None,
+            });
+        }
+
+        let daemon = ServiceDaemon::new()
+            .map_err(|e| QspError::Invalid(format!("Could not start device discovery: {e}")))?;
         let receiver = daemon
             .browse(MDNS_SERVICE_TYPE)
             .map_err(|e| QspError::Invalid(format!("Could not start device discovery: {e}")))?;
@@ -53,6 +83,7 @@ impl MdnsService {
         let qr_clone = Arc::clone(&qr_sender);
         let self_id_clone = self_id_str.clone();
 
+        let browse_events = event_tx.clone();
         let browse_task = tokio::spawn(async move {
             while let Ok(event) = receiver.recv_async().await {
                 match event {
@@ -64,35 +95,6 @@ impl MdnsService {
                         if ep_id == self_id_clone {
                             continue;
                         }
-
-                        let txt_n = info.get_property_val_str("n");
-                        let endpoint_info = txt_n.and_then(EndpointInfo::decode_txt_n);
-
-                        let mut device_name = endpoint_info
-                            .as_ref()
-                            .and_then(|ei| ei.name.clone())
-                            .unwrap_or_else(|| "Nearby Device".to_string());
-                        let mut qr_paired = false;
-
-                        if let Some(ei) = &endpoint_info {
-                            if let Some(qr_data) = &ei.qr_code_data {
-                                if let Some(sender) = qr_clone.read().ok().and_then(|g| g.clone()) {
-                                    if qr_data == &sender.advertising_token {
-                                        qr_paired = true;
-                                    } else if qr_data.len() > 28 {
-                                        if let Some(decrypted) = sender.decrypt_receiver_name(qr_data) {
-                                            device_name = decrypted;
-                                            qr_paired = true;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        let device_type = endpoint_info
-                            .as_ref()
-                            .map(|ei| ei.device_type)
-                            .unwrap_or(DeviceType::Unknown);
 
                         let port = info.get_port();
                         let mut addresses: Vec<SocketAddr> = info
@@ -125,37 +127,19 @@ impl MdnsService {
                             continue;
                         }
 
-                        let device = RemoteDeviceInfo {
-                            id: ep_id.clone(),
-                            name: device_name,
-                            device_type,
+                        let device = describe_peer(
+                            ep_id,
+                            info.get_property_val_str("n"),
                             addresses,
                             port,
-                            qr_paired,
-                            fingerprint: None,
-                        };
-                        if let Ok(mut g) = gone_clone.write() {
-                            g.remove(&ep_id);
-                        }
-                        if let Ok(mut map) = peers_clone.write() {
-                            map.insert(ep_id, device.clone());
-                        }
-                        let _ = event_tx.send(QspEvent::DeviceFound { device });
+                            &qr_clone,
+                        );
+                        add_peer(device, &peers_clone, &gone_clone, &browse_events);
                     }
                     ServiceEvent::ServiceRemoved(_ty, fullname) => {
                         let ep_id = parse_mdns_endpoint_id(&fullname)
                             .unwrap_or_else(|| fullname.clone());
-                        let removed = peers_clone
-                            .write()
-                            .ok()
-                            .and_then(|mut m| m.remove(&ep_id));
-                        if let Some(dev) = &removed {
-                            if let Ok(mut g) = gone_clone.write() {
-                                g.retain(|_, (_, at)| at.elapsed() < PEER_GRACE);
-                                g.insert(ep_id.clone(), (dev.clone(), Instant::now()));
-                            }
-                            let _ = event_tx.send(QspEvent::DeviceLost { id: ep_id });
-                        }
+                        drop_peer(ep_id, &peers_clone, &gone_clone, &browse_events);
                     }
                     other => {
                         debug!("mDNS browse event: {:?}", other);
@@ -165,14 +149,49 @@ impl MdnsService {
         });
 
         Ok(Self {
-            daemon,
+            daemon: Some(daemon),
+            device_type,
+            event_tx,
+            advertisement: RwLock::new(None),
             self_endpoint_id: self_id_str,
             registered_fullname: RwLock::new(None),
             peers,
             recent_gone,
             qr_sender,
-            _browse_task: browse_task,
+            _browse_task: Some(browse_task),
         })
+    }
+
+    /// Report a device the host app found through its own Bonjour browser. Calling it again for
+    /// the same instance updates that device.
+    pub fn external_found(
+        &self,
+        instance_name: &str,
+        txt_n: Option<&str>,
+        addresses: Vec<SocketAddr>,
+    ) {
+        let ep_id =
+            parse_mdns_endpoint_id(instance_name).unwrap_or_else(|| instance_name.to_string());
+        let Some(port) = addresses.first().map(|a| a.port()).filter(|p| *p != 0) else {
+            return;
+        };
+        if ep_id == self.self_endpoint_id {
+            return;
+        }
+        let device = describe_peer(ep_id, txt_n, addresses, port, &self.qr_sender);
+        add_peer(device, &self.peers, &self.recent_gone, &self.event_tx);
+    }
+
+    /// Report that a device from `external_found` stopped advertising.
+    pub fn external_lost(&self, instance_name: &str) {
+        let ep_id =
+            parse_mdns_endpoint_id(instance_name).unwrap_or_else(|| instance_name.to_string());
+        drop_peer(ep_id, &self.peers, &self.recent_gone, &self.event_tx);
+    }
+
+    /// What the host app should publish, or `None` while this device is hidden.
+    pub fn advertisement(&self) -> Option<Advertisement> {
+        self.advertisement.read().ok().and_then(|g| g.clone())
     }
 
     pub fn set_qr_sender(&self, sender: Option<Arc<QuickShareQrSender>>) {
@@ -191,8 +210,19 @@ impl MdnsService {
         self.stop_advertising();
 
         let instance_name = format_mdns_instance_name(endpoint_id);
-        let endpoint_info = EndpointInfo::new(device_name, DeviceType::Laptop, qr_advertising_token);
+        let endpoint_info = EndpointInfo::new(device_name, self.device_type, qr_advertising_token);
         let txt_n = endpoint_info.encode_txt_n();
+
+        let Some(daemon) = &self.daemon else {
+            if let Ok(mut g) = self.advertisement.write() {
+                *g = Some(Advertisement {
+                    instance_name,
+                    txt_n,
+                    port,
+                });
+            }
+            return Ok(());
+        };
 
         let host_label = format!(
             "{}.local.",
@@ -223,7 +253,7 @@ impl MdnsService {
         .enable_addr_auto();
 
         let fullname = service_info.get_fullname().to_string();
-        self.daemon
+        daemon
             .register(service_info)
             .map_err(|e| QspError::Invalid(format!("Could not advertise this device: {e}")))?;
 
@@ -234,13 +264,17 @@ impl MdnsService {
     }
 
     pub fn stop_advertising(&self) {
+        if let Ok(mut g) = self.advertisement.write() {
+            *g = None;
+        }
+        let Some(daemon) = &self.daemon else { return };
         let prev = self
             .registered_fullname
             .write()
             .ok()
             .and_then(|mut g| g.take());
         if let Some(fullname) = prev {
-            match self.daemon.unregister(&fullname) {
+            match daemon.unregister(&fullname) {
                 // Wait for the goodbye packet so peers (and our own cache) drop the record
                 // even when the process exits right after this.
                 Ok(rx) => {
@@ -271,6 +305,9 @@ impl MdnsService {
     }
 
     pub fn is_advertising(&self) -> bool {
+        if self.daemon.is_none() {
+            return self.advertisement().is_some();
+        }
         self.registered_fullname
             .read()
             .map(|g| g.is_some())
@@ -283,8 +320,82 @@ impl MdnsService {
 
     pub fn shutdown(&self) {
         self.stop_advertising();
-        let _ = self.daemon.shutdown();
+        if let Some(daemon) = &self.daemon {
+            let _ = daemon.shutdown();
+        }
     }
+}
+
+/// Turn a discovered service into a device, recognizing one that scanned our QR code.
+fn describe_peer(
+    id: String,
+    txt_n: Option<&str>,
+    addresses: Vec<SocketAddr>,
+    port: u16,
+    qr_sender: &RwLock<Option<Arc<QuickShareQrSender>>>,
+) -> RemoteDeviceInfo {
+    let endpoint_info = txt_n.and_then(EndpointInfo::decode_txt_n);
+    let mut name = endpoint_info
+        .as_ref()
+        .and_then(|ei| ei.name.clone())
+        .unwrap_or_else(|| "Nearby Device".to_string());
+    let mut qr_paired = false;
+
+    if let Some(qr_data) = endpoint_info.as_ref().and_then(|ei| ei.qr_code_data.as_ref()) {
+        if let Some(sender) = qr_sender.read().ok().and_then(|g| g.clone()) {
+            if qr_data == &sender.advertising_token {
+                qr_paired = true;
+            } else if qr_data.len() > 28 {
+                if let Some(decrypted) = sender.decrypt_receiver_name(qr_data) {
+                    name = decrypted;
+                    qr_paired = true;
+                }
+            }
+        }
+    }
+
+    RemoteDeviceInfo {
+        id,
+        name,
+        device_type: endpoint_info
+            .map(|ei| ei.device_type)
+            .unwrap_or(DeviceType::Unknown),
+        addresses,
+        port,
+        qr_paired,
+        fingerprint: None,
+    }
+}
+
+fn add_peer(
+    device: RemoteDeviceInfo,
+    peers: &RwLock<HashMap<String, RemoteDeviceInfo>>,
+    recent_gone: &RwLock<HashMap<String, (RemoteDeviceInfo, Instant)>>,
+    event_tx: &broadcast::Sender<QspEvent>,
+) {
+    if let Ok(mut g) = recent_gone.write() {
+        g.remove(&device.id);
+    }
+    if let Ok(mut map) = peers.write() {
+        map.insert(device.id.clone(), device.clone());
+    }
+    let _ = event_tx.send(QspEvent::DeviceFound { device });
+}
+
+fn drop_peer(
+    id: String,
+    peers: &RwLock<HashMap<String, RemoteDeviceInfo>>,
+    recent_gone: &RwLock<HashMap<String, (RemoteDeviceInfo, Instant)>>,
+    event_tx: &broadcast::Sender<QspEvent>,
+) {
+    let Some(device) = peers.write().ok().and_then(|mut m| m.remove(&id)) else {
+        return;
+    };
+    if let Ok(mut g) = recent_gone.write() {
+        g.retain(|_, (_, at)| at.elapsed() < PEER_GRACE);
+        g.insert(id.clone(), (device, Instant::now()));
+    }
+    let _ = event_tx.send(QspEvent::DeviceLost { id });
 }
 
 fn is_local_ip(ip: &IpAddr) -> bool {

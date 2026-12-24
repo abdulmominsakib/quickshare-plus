@@ -43,6 +43,8 @@ impl EndpointInfo {
             "Mac"
         } else if cfg!(target_os = "windows") {
             "PC"
+        } else if cfg!(target_os = "ios") {
+            "iPhone"
         } else {
             "Computer"
         };

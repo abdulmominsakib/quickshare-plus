@@ -3847,6 +3847,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "qsp-ios"
+version = "1.8.0"
+dependencies = [
+ "qsp-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "qsp-shell-menu"
 version = "1.8.0"
 dependencies = [

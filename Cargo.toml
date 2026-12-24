@@ -2,6 +2,7 @@
 members = [
     "crates/qsp-core",
     "crates/qsp-shell-menu",
+    "crates/qsp-ios",
     "src-tauri",
 ]
 resolver = "2"

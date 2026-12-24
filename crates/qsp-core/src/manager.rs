@@ -12,12 +12,12 @@ use uuid::Uuid;
 use crate::endpoint::generate_endpoint_id;
 use crate::error::{QspError, Result};
 use crate::inbound::{run_inbound_session, InboundConfig, InboundConsentHandle};
-use crate::mdns::MdnsService;
+use crate::mdns::{Advertisement, MdnsService};
 use crate::outbound::{run_outbound_session, OutboundPayload};
 use crate::qr::{QuickShareQrCode, QuickShareQrSender};
 use crate::safety::{ReceiveRules, available_disk_bytes, cleanup_abandoned_partials, expand_selection};
 use crate::types::{
-    DoctorCheck, DoctorReport, QrPairingResult, QspEvent, RemoteDeviceInfo, SendQrSession,
+    DeviceType, DoctorCheck, DoctorReport, QrPairingResult, QspEvent, RemoteDeviceInfo, SendQrSession,
     TextKind, VisibilityMode,
 };
 use crate::usb::find_adb_binary;
@@ -34,6 +34,10 @@ pub struct ManagerConfig {
     pub auto_accept_trusted: bool,
     pub auto_accept_qr: bool,
     pub receive_rules: ReceiveRules,
+    /// How this device introduces itself to others.
+    pub device_type: DeviceType,
+    /// The host app browses and advertises itself (see `MdnsService::external_found`).
+    pub external_discovery: bool,
 }
 
 impl Default for ManagerConfig {
@@ -42,6 +46,8 @@ impl Default for ManagerConfig {
             "Mac"
         } else if cfg!(target_os = "windows") {
             "PC"
+        } else if cfg!(target_os = "ios") {
+            "iPhone"
         } else {
             "Computer"
         };
@@ -63,6 +69,12 @@ impl Default for ManagerConfig {
             auto_accept_trusted: true,
             auto_accept_qr: true,
             receive_rules: ReceiveRules::default(),
+            device_type: if cfg!(target_os = "ios") {
+                DeviceType::Phone
+            } else {
+                DeviceType::Laptop
+            },
+            external_discovery: cfg!(target_os = "ios"),
         }
     }
 }
@@ -97,7 +109,12 @@ impl QuickShareManager {
 
         let endpoint_id = generate_endpoint_id();
         let (event_tx, _) = broadcast::channel(256);
-        let mdns = Arc::new(MdnsService::start(endpoint_id, event_tx.clone())?);
+        let mdns = Arc::new(MdnsService::start(
+            endpoint_id,
+            config.device_type,
+            config.external_discovery,
+            event_tx.clone(),
+        )?);
 
         if config.visibility != VisibilityMode::Paused {
             mdns.advertise(&endpoint_id, &config.device_name, listen_port, None)?;
@@ -188,6 +205,26 @@ impl QuickShareManager {
 
     pub fn discovered_devices(&self) -> Vec<RemoteDeviceInfo> {
         self.mdns.peers()
+    }
+
+    /// With `external_discovery`: what the host app should publish right now.
+    pub fn advertisement(&self) -> Option<Advertisement> {
+        self.mdns.advertisement()
+    }
+
+    /// With `external_discovery`: a device the host app found.
+    pub fn external_device_found(
+        &self,
+        instance_name: &str,
+        txt_n: Option<&str>,
+        addresses: Vec<SocketAddr>,
+    ) {
+        self.mdns.external_found(instance_name, txt_n, addresses);
+    }
+
+    /// With `external_discovery`: a device the host app no longer sees.
+    pub fn external_device_lost(&self, instance_name: &str) {
+        self.mdns.external_lost(instance_name);
     }
 
     /// A nearby device, or one that dropped out of discovery only moments ago.
@@ -433,9 +470,13 @@ impl QuickShareManager {
         target: RemoteDeviceInfo,
         payload: OutboundPayload,
     ) {
-        let (device_name, qr_sender) = {
+        let (device_name, device_type, qr_sender) = {
             let g = self.state.read().unwrap();
-            (g.config.device_name.clone(), g.send_qr.clone())
+            (
+                g.config.device_name.clone(),
+                g.config.device_type,
+                g.send_qr.clone(),
+            )
         };
         let endpoint_id = self.endpoint_id_str();
         let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -451,6 +492,7 @@ impl QuickShareManager {
             let res = run_outbound_session(
                 tid.clone(),
                 device_name,
+                device_type,
                 endpoint_id,
                 target,
                 payload,

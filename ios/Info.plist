@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>AppGroup</key>
+  <string>group.$(APP_BUNDLE_ID)</string>
+  <key>CFBundleDisplayName</key>
+  <string>$(APP_DISPLAY_NAME)</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_FC9F5ED42C8A._tcp</string>
+  </array>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Finds phones and computers on your Wi-Fi and sends files straight to them.</string>
+  <key>NSCameraUsageDescription</key>
+  <string>Scans the code shown on the other phone so you can receive its files.</string>
+  <key>NSPhotoLibraryAddUsageDescription</key>
+  <string>Saves photos and videos you received to your library.</string>
+  <key>UIFileSharingEnabled</key>
+  <true/>
+  <key>LSSupportsOpeningDocumentsInPlace</key>
+  <true/>
+  <key>UILaunchScreen</key>
+  <dict/>
+</dict>
+</plist>

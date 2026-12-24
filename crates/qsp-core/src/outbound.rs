@@ -150,6 +150,7 @@ pub async fn connect_any(addresses: &[SocketAddr]) -> Result<TcpStream> {
 pub async fn run_outbound_session(
     transfer_id: String,
     local_device_name: String,
+    local_device_type: DeviceType,
     local_endpoint_id: String,
     target_device: RemoteDeviceInfo,
     payload: OutboundPayload,
@@ -160,6 +161,7 @@ pub async fn run_outbound_session(
     let res = run_outbound_session_inner(
         &transfer_id,
         local_device_name,
+        local_device_type,
         local_endpoint_id,
         target_device,
         payload,
@@ -192,6 +194,7 @@ type HandshakeOutput = (
 async fn connect_and_handshake(
     transfer_id: &str,
     local_device_name: &str,
+    local_device_type: DeviceType,
     local_endpoint_id: String,
     target_device: &RemoteDeviceInfo,
     event_tx: &broadcast::Sender<QspEvent>,
@@ -202,7 +205,7 @@ async fn connect_and_handshake(
     let writer = Arc::new(Mutex::new(writer_raw));
 
     // 1. Send ConnectionRequest
-    let ep_info = EndpointInfo::new(local_device_name, DeviceType::Laptop, None);
+    let ep_info = EndpointInfo::new(local_device_name, local_device_type, None);
     let conn_req = OfflineFrame {
         version: Some(OfflineVersion::V1 as i32),
         v1: Some(V1Frame {
@@ -306,6 +309,7 @@ async fn connect_and_handshake(
 async fn run_outbound_session_inner(
     transfer_id: &str,
     local_device_name: String,
+    local_device_type: DeviceType,
     local_endpoint_id: String,
     target_device: RemoteDeviceInfo,
     payload: OutboundPayload,
@@ -317,6 +321,7 @@ async fn run_outbound_session_inner(
         res = connect_and_handshake(
             transfer_id,
             &local_device_name,
+            local_device_type,
             local_endpoint_id,
             &target_device,
             event_tx,
