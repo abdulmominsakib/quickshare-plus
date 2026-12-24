@@ -3812,7 +3812,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "qsp-core"
-version = "1.8.0"
+version = "1.8.2"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -3848,7 +3848,7 @@ dependencies = [
 
 [[package]]
 name = "qsp-ios"
-version = "1.8.0"
+version = "1.8.2"
 dependencies = [
  "qsp-core",
  "serde",
@@ -3859,7 +3859,7 @@ dependencies = [
 
 [[package]]
 name = "qsp-shell-menu"
-version = "1.8.0"
+version = "1.8.2"
 dependencies = [
  "serde_json",
  "uuid",
@@ -3893,7 +3893,7 @@ dependencies = [
 
 [[package]]
 name = "quickshare-plus"
-version = "1.8.0"
+version = "1.8.2"
 dependencies = [
  "base64 0.22.1",
  "chrono",
