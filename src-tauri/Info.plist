@@ -2,6 +2,11 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <!-- Menu bar app by default; the Dock icon is turned on at runtime when it is wanted.
+       Without this, macOS puts the app back in the Dock each time it is opened through the
+       system, which every send from the Share menu does. -->
+  <key>LSUIElement</key>
+  <true/>
   <key>NSLocalNetworkUsageDescription</key>
   <string>QuickShare+ uses your local Wi-Fi network to discover nearby Android devices and transfer files via Google Quick Share.</string>
   <key>NSBonjourServices</key>

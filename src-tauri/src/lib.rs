@@ -206,8 +206,17 @@ fn handle_opened_urls(app: &tauri::AppHandle, urls: Vec<tauri::Url>) {
     let Some(handoff) = parse_opened_urls(&urls) else {
         return;
     };
+    if app.try_state::<AppState>().is_none() {
+        EARLY_SHARES.lock_safe().push(handoff);
+        return;
+    }
     enqueue_share_handoff(app, handoff);
 }
+
+/// Shares that launched the app: macOS delivers them before `setup` has created `AppState`,
+/// and touching the state then would abort the app.
+#[cfg(target_os = "macos")]
+static EARLY_SHARES: std::sync::Mutex<Vec<ShareHandoff>> = std::sync::Mutex::new(Vec::new());
 
 pub(crate) fn should_auto_copy_inbound(
     mode: AutoCopyMode,
@@ -474,7 +483,11 @@ pub fn run() {
             }
 
             #[cfg(target_os = "macos")]
-            if launched_in_background {
+            let early_shares = std::mem::take(&mut *EARLY_SHARES.lock_safe());
+
+            // Launched without its window (at login, or by a share): no Dock icon either.
+            #[cfg(target_os = "macos")]
+            if launched_in_background || !early_shares.is_empty() {
                 let policy = if initial_show_in_dock {
                     tauri::ActivationPolicy::Regular
                 } else {
@@ -486,10 +499,13 @@ pub fn run() {
             #[cfg(not(target_os = "macos"))]
             let cold_share = parse_cli_share_args(&std::env::args().collect::<Vec<_>>());
             #[cfg(target_os = "macos")]
-            let cold_share: Option<ShareHandoff> = None;
+            let cold_share = early_shares;
 
-            if let Some(handoff) = cold_share {
-                enqueue_share_handoff(app.handle(), handoff);
+            let mut cold_share = cold_share.into_iter().peekable();
+            if cold_share.peek().is_some() {
+                for handoff in cold_share {
+                    enqueue_share_handoff(app.handle(), handoff);
+                }
             } else if !launched_in_background {
                 if let Some(win) = app.get_webview_window("main") {
                     let _ = win.show();

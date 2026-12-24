@@ -27,7 +27,7 @@ use crate::proto::offline::{
     os_info::OsType,
     payload_transfer_frame::{
         control_message::EventType as ControlEvent, payload_chunk::Flags as ChunkFlags,
-        payload_header::PayloadType, PacketType, PayloadChunk, PayloadHeader,
+        payload_header::PayloadType, ControlMessage, PacketType, PayloadChunk, PayloadHeader,
     },
     v1_frame::FrameType as OfflineFrameType,
     ConnectionResponseFrame, DisconnectionFrame, KeepAliveFrame, OfflineFrame, OsInfo,
@@ -902,9 +902,19 @@ where
                                     })
                                     .await
                                     .map_err(|_| QspError::Protocol("Disk commit failure".into()))?;
-                                let final_path = ack_rx
+                                let committed = ack_rx
                                     .await
-                                    .map_err(|_| QspError::Protocol("Disk writer dropped".into()))??;
+                                    .map_err(|_| QspError::Protocol("Disk writer dropped".into()))
+                                    .and_then(|r| r);
+                                let final_path = match committed {
+                                    Ok(path) => path,
+                                    Err(e) => {
+                                        // The sender has no bytes left to send, so hanging up
+                                        // alone would look like a finished transfer to it.
+                                        let _ = send_payload_error(send_encrypted, header).await;
+                                        return Err(e);
+                                    }
+                                };
 
                                 saved_paths.push(final_path);
                                 completed_files += 1;
@@ -1207,20 +1217,45 @@ where
     F: Fn(OfflineFrame) -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
-    let ack = OfflineFrame {
+    send_payload_reply(send_encrypted, header, PacketType::PayloadAck, None).await
+}
+
+async fn send_payload_error<F, Fut>(send_encrypted: &F, header: PayloadHeader) -> Result<()>
+where
+    F: Fn(OfflineFrame) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let error = ControlMessage {
+        event: Some(ControlEvent::PayloadError as i32),
+        offset: None,
+    };
+    send_payload_reply(send_encrypted, header, PacketType::Control, Some(error)).await
+}
+
+async fn send_payload_reply<F, Fut>(
+    send_encrypted: &F,
+    header: PayloadHeader,
+    packet_type: PacketType,
+    control_message: Option<ControlMessage>,
+) -> Result<()>
+where
+    F: Fn(OfflineFrame) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let reply = OfflineFrame {
         version: Some(OfflineVersion::V1 as i32),
         v1: Some(V1Frame {
             r#type: Some(OfflineFrameType::PayloadTransfer as i32),
             payload_transfer: Some(PayloadTransferFrame {
-                packet_type: Some(PacketType::PayloadAck as i32),
+                packet_type: Some(packet_type as i32),
                 payload_header: Some(header),
                 payload_chunk: None,
-                control_message: None,
+                control_message,
             }),
             ..Default::default()
         }),
     };
-    send_encrypted(ack).await
+    send_encrypted(reply).await
 }
 
 pub async fn send_disconnection<F, Fut>(send_encrypted: &F) -> Result<()>

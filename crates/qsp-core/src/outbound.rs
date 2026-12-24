@@ -79,8 +79,29 @@ enum OutboundReadEvent {
     Sharing(Box<SharingFrame>),
     PayloadAck(i64),
     SafeDisconnectAck,
+    /// The peer ended the session itself: a Disconnection frame, or a plain end of stream.
     Closed,
+    /// The connection broke. Bytes already written may never have reached the peer.
+    Lost,
     Error(QspError),
+}
+
+/// Whether a peer that ended the session has taken every file.
+///
+/// Acking file payloads is optional: many phones never do it, and just disconnect once they
+/// have everything. A peer that acked some files does support it, so a missing ack from that
+/// one means the file was not saved.
+fn close_means_delivered(
+    completed_files: usize,
+    total_files: usize,
+    pending_acks: &HashSet<i64>,
+) -> bool {
+    let acked = total_files - pending_acks.len();
+    completed_files == total_files && (acked == 0 || pending_acks.is_empty())
+}
+
+fn is_sharing_cancel(sf: &SharingFrame) -> bool {
+    sf.v1.as_ref().and_then(|v| v.r#type) == Some(SharingFrameType::Cancel as i32)
 }
 
 enum FileChunkMsg {
@@ -348,16 +369,19 @@ async fn run_outbound_session_inner(
         loop {
             let raw = match read_frame(&mut reader).await {
                 Ok(r) => r,
+                Err(QspError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    let _ = rx_ev_tx.send(OutboundReadEvent::Closed).await;
+                    break;
+                }
                 Err(QspError::Io(e))
                     if matches!(
                         e.kind(),
-                        std::io::ErrorKind::UnexpectedEof
-                            | std::io::ErrorKind::ConnectionReset
+                        std::io::ErrorKind::ConnectionReset
                             | std::io::ErrorKind::ConnectionAborted
                             | std::io::ErrorKind::BrokenPipe
                     ) =>
                 {
-                    let _ = rx_ev_tx.send(OutboundReadEvent::Closed).await;
+                    let _ = rx_ev_tx.send(OutboundReadEvent::Lost).await;
                     break;
                 }
                 Err(e) => {
@@ -717,7 +741,7 @@ where
                 match timeout(rem, rx_ev_rx.recv()).await {
                     Ok(Some(OutboundReadEvent::PayloadAck(p))) if p == pid => break,
                     Ok(Some(OutboundReadEvent::SafeDisconnectAck)) => break,
-                    Ok(Some(OutboundReadEvent::Closed)) | Ok(None) => {
+                    Ok(Some(OutboundReadEvent::Closed | OutboundReadEvent::Lost)) | Ok(None) => {
                         peer_closed = true;
                         break;
                     }
@@ -744,7 +768,7 @@ where
                     }
                     match timeout(rem, rx_ev_rx.recv()).await {
                         Ok(Some(OutboundReadEvent::SafeDisconnectAck))
-                        | Ok(Some(OutboundReadEvent::Closed))
+                        | Ok(Some(OutboundReadEvent::Closed | OutboundReadEvent::Lost))
                         | Ok(None)
                         | Err(_) => break,
                         Ok(Some(_)) => {}
@@ -851,10 +875,7 @@ where
                             Some(OutboundReadEvent::PayloadAck(pid)) => {
                                 pending_acks.remove(&pid);
                             }
-                            Some(OutboundReadEvent::Sharing(sf))
-                                if sf.v1.as_ref().and_then(|v| v.r#type)
-                                    == Some(SharingFrameType::Cancel as i32) =>
-                            {
+                            Some(OutboundReadEvent::Sharing(sf)) if is_sharing_cancel(&sf) => {
                                 file_reader_task.abort();
                                 let _ = send_disconnection(send_encrypted).await;
                                 return Err(QspError::Canceled(CancellationReason::UserCanceled));
@@ -863,7 +884,13 @@ where
                                 file_reader_task.abort();
                                 return Err(e);
                             }
-                            Some(OutboundReadEvent::Closed) | None => {
+                            Some(OutboundReadEvent::Closed)
+                                if close_means_delivered(completed_files, total_files, &pending_acks) =>
+                            {
+                                pending_acks.clear();
+                                break;
+                            }
+                            Some(OutboundReadEvent::Closed | OutboundReadEvent::Lost) | None => {
                                 file_reader_task.abort();
                                 if completed_files == total_files && pending_acks.is_empty() {
                                     // Everything was sent and acknowledged; the peer just hung up.
@@ -976,12 +1003,19 @@ where
                         Ok(Some(OutboundReadEvent::SafeDisconnectAck)) => {
                             pending_acks.clear();
                         }
-                        Ok(Some(OutboundReadEvent::Closed)) | Ok(None) => {
-                            // Acks arrive before Closed (ordered channel), so anything still
-                            // pending here was never acknowledged.
-                            if pending_acks.is_empty() {
-                                break;
-                            }
+                        Ok(Some(OutboundReadEvent::Sharing(sf))) if is_sharing_cancel(&sf) => {
+                            let _ = send_disconnection(send_encrypted).await;
+                            return Err(QspError::Canceled(CancellationReason::UserCanceled));
+                        }
+                        // Acks arrive before Closed (ordered channel), so anything still
+                        // pending here was never acknowledged.
+                        Ok(Some(OutboundReadEvent::Closed))
+                            if close_means_delivered(completed_files, total_files, &pending_acks) =>
+                        {
+                            debug!("Peer took every file and disconnected without acking");
+                            pending_acks.clear();
+                        }
+                        Ok(Some(OutboundReadEvent::Closed | OutboundReadEvent::Lost)) | Ok(None) => {
                             warn!("Peer closed with {} file(s) unacknowledged", pending_acks.len());
                             return Err(QspError::PeerClosed);
                         }
@@ -1062,7 +1096,7 @@ async fn recv_sharing_or_cancel(
                         warn!("Skipping sharing frame {ty:?} while awaiting {want:?}");
                     }
                     Ok(Some(OutboundReadEvent::Error(e))) => return Err(e),
-                    Ok(Some(OutboundReadEvent::Closed)) | Ok(None) => {
+                    Ok(Some(OutboundReadEvent::Closed | OutboundReadEvent::Lost)) | Ok(None) => {
                         return Err(QspError::PeerClosed);
                     }
                     Ok(Some(_)) => {}

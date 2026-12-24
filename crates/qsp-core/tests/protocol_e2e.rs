@@ -1373,3 +1373,185 @@ async fn test_receive_rules_sort_files_and_contain_a_hostile_device_name() {
     receiver.shutdown();
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// What the scripted receiver does once it has read every byte of both files.
+#[derive(Clone, Copy, Debug)]
+enum AfterFiles {
+    /// Ends the session with a Disconnection frame, never having acked a payload.
+    Disconnect,
+    /// Just closes the socket, never having acked a payload.
+    Hangup,
+    /// Acks only the first file, then disconnects: the second one was not saved.
+    AckFirstThenDisconnect,
+    /// Cancels, then disconnects.
+    CancelThenDisconnect,
+    /// Disconnects after the first file, before the second one has arrived.
+    DisconnectAfterFirstFile,
+}
+
+/// Send two files to a scripted receiver and return the outcome the user would see.
+async fn send_two_files_to(after: AfterFiles) -> Result<(), String> {
+    use prost::Message;
+    use qsp_core::framing::{read_frame, send_secure, write_frame};
+    use qsp_core::inbound::{build_disconnection_request, send_bytes_payload};
+    use qsp_core::proto::offline::{
+        connection_response_frame::ResponseStatus,
+        offline_frame::Version as OV,
+        payload_transfer_frame::{PacketType, PayloadHeader},
+        v1_frame::FrameType as OT,
+        ConnectionResponseFrame, OfflineFrame, PayloadTransferFrame, V1Frame,
+    };
+    use qsp_core::proto::sharing_nearby::{
+        connection_response_frame::Status as SStatus, frame::Version as SV,
+        v1_frame::FrameType as ST, ConnectionResponseFrame as SResp, Frame as SFrame,
+        PairedKeyEncryptionFrame, PairedKeyResultFrame, V1Frame as SV1,
+    };
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    let dir = temp_dir(&format!("tx_unacked_{after:?}"));
+    // When the receiver leaves after the first file, the second one must be far larger than the
+    // socket buffers, so it cannot be fully sent before the hang-up.
+    let second_len = match after {
+        AfterFiles::DisconnectAfterFirstFile => 32 * 1024 * 1024,
+        _ => 1024 * 1024,
+    };
+    let files = vec![dir.join("a.bin"), dir.join("b.bin")];
+    std::fs::write(&files[0], vec![1u8; 10_000]).unwrap();
+    std::fs::write(&files[1], vec![2u8; second_len]).unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let peer = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (mut rd, wr) = stream.into_split();
+        let wr = Arc::new(Mutex::new(wr));
+        let _conn_req = read_frame(&mut rd).await.unwrap();
+        let client_init = read_frame(&mut rd).await.unwrap();
+        let hs = Ukey2ServerHandshake::handle_client_init(&client_init).unwrap();
+        write_frame(&mut *wr.lock().await, hs.server_init_bytes()).await.unwrap();
+        let finish = read_frame(&mut rd).await.unwrap();
+        let keys = hs.finish(&finish).unwrap();
+        let _client_resp = read_frame(&mut rd).await.unwrap();
+        #[allow(deprecated)]
+        let resp = OfflineFrame {
+            version: Some(OV::V1 as i32),
+            v1: Some(V1Frame {
+                r#type: Some(OT::ConnectionResponse as i32),
+                connection_response: Some(ConnectionResponseFrame {
+                    response: Some(ResponseStatus::Accept as i32),
+                    status: Some(0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        };
+        write_frame(&mut *wr.lock().await, &resp.encode_to_vec()).await.unwrap();
+
+        let tx = Arc::new(Mutex::new(SecureChannel::new(&keys)));
+        let mut rx = SecureChannel::new(&keys);
+        let send = |f: OfflineFrame| {
+            let (w, t) = (Arc::clone(&wr), Arc::clone(&tx));
+            async move { send_secure(&w, &t, f.encode_to_vec()).await }
+        };
+        let sharing = |ty: ST, body: SV1| {
+            SFrame {
+                version: Some(SV::V1 as i32),
+                v1: Some(SV1 { r#type: Some(ty as i32), ..body }),
+            }
+            .encode_to_vec()
+        };
+        let pke = PairedKeyEncryptionFrame {
+            signed_data: Some(vec![0; 72]),
+            secret_id_hash: Some(vec![0; 6]),
+            ..Default::default()
+        };
+        let pke = SV1 { paired_key_encryption: Some(pke), ..Default::default() };
+        send_bytes_payload(&send, sharing(ST::PairedKeyEncryption, pke), 11).await.unwrap();
+        let pkr = PairedKeyResultFrame { status: Some(3), os_type: None };
+        let pkr = SV1 { paired_key_result: Some(pkr), ..Default::default() };
+        send_bytes_payload(&send, sharing(ST::PairedKeyResult, pkr), 12).await.unwrap();
+        for _ in 0..3 {
+            next_payload(&mut rd, &mut rx).await; // PKE, PKR, Introduction
+        }
+        let ok = SResp { status: Some(SStatus::Accept as i32), ..Default::default() };
+        let ok = SV1 { connection_response: Some(ok), ..Default::default() };
+        send_bytes_payload(&send, sharing(ST::Response, ok), 13).await.unwrap();
+
+        let (first_pid, first) = next_payload(&mut rd, &mut rx).await;
+        assert_eq!(first.len(), 10_000);
+        if matches!(after, AfterFiles::DisconnectAfterFirstFile) {
+            send(build_disconnection_request()).await.unwrap();
+            return;
+        }
+        let (_, second) = next_payload(&mut rd, &mut rx).await;
+        assert_eq!(second.len(), second_len);
+        match after {
+            AfterFiles::Hangup => return,
+            AfterFiles::AckFirstThenDisconnect => {
+                let ack = PayloadTransferFrame {
+                    packet_type: Some(PacketType::PayloadAck as i32),
+                    payload_header: Some(PayloadHeader {
+                        id: Some(first_pid),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                send(OfflineFrame {
+                    version: Some(OV::V1 as i32),
+                    v1: Some(V1Frame {
+                        r#type: Some(OT::PayloadTransfer as i32),
+                        payload_transfer: Some(ack),
+                        ..Default::default()
+                    }),
+                })
+                .await
+                .unwrap();
+            }
+            AfterFiles::CancelThenDisconnect => {
+                let cancel = sharing(ST::Cancel, SV1::default());
+                send_bytes_payload(&send, cancel, 14).await.unwrap();
+            }
+            _ => {}
+        }
+        send(build_disconnection_request()).await.unwrap();
+        // Keep reading until the sender is done, so our close is never a reset.
+        while read_frame(&mut rd).await.is_ok() {}
+    });
+
+    let sender = start_test_manager("FileTxMac", dir.clone(), VisibilityMode::Paused).await;
+    let mut events = sender.subscribe();
+    sender.send_files_to_device(loopback_target(port), files).await.unwrap();
+    let outcome = timeout(Duration::from_secs(20), async {
+        loop {
+            match events.recv().await {
+                Ok(QspEvent::TransferCompleted { .. }) => return Ok(()),
+                Ok(QspEvent::TransferFailed { error, .. }) => return Err(error),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("file transfer outcome timeout");
+    peer.await.unwrap();
+    sender.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+    outcome
+}
+
+/// Many phones never ack file payloads: they take every byte and end the session. That is a
+/// finished send, not "The other device closed the connection."
+#[tokio::test]
+async fn test_file_send_succeeds_when_peer_never_acks_and_disconnects() {
+    assert_eq!(send_two_files_to(AfterFiles::Disconnect).await, Ok(()));
+    assert_eq!(send_two_files_to(AfterFiles::Hangup).await, Ok(()));
+}
+
+#[tokio::test]
+async fn test_file_send_still_fails_when_peer_did_not_take_everything() {
+    let closed = qsp_core::QspError::PeerClosed.user_message();
+    assert_eq!(send_two_files_to(AfterFiles::AckFirstThenDisconnect).await, Err(closed));
+    assert!(send_two_files_to(AfterFiles::DisconnectAfterFirstFile).await.is_err());
+    let canceled = send_two_files_to(AfterFiles::CancelThenDisconnect).await.unwrap_err();
+    assert!(canceled.to_lowercase().contains("cancel"), "got: {canceled}");
+}
