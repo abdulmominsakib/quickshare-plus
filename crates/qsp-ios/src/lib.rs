@@ -4,12 +4,16 @@
 //! entitlement is needed.
 #![allow(clippy::missing_safety_doc)]
 
+use std::collections::HashSet;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use qsp_core::{DeviceType, ManagerConfig, QuickShareManager};
+use qsp_core::{
+    DeviceType, ManagerConfig, QuickShareManager, ReceiveRules, TextKind, VisibilityMode,
+};
+use serde::Deserialize;
 use tokio::runtime::Runtime;
 use tokio::sync::broadcast::error::RecvError;
 
@@ -18,6 +22,19 @@ pub type EventCallback = extern "C" fn(json: *const c_char, context: *mut c_void
 pub struct QspEngine {
     runtime: Runtime,
     manager: QuickShareManager,
+}
+
+/// Settings the user can change while the engine runs.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Options {
+    device_name: String,
+    visibility: VisibilityMode,
+    trusted_fingerprints: HashSet<String>,
+    auto_accept_trusted: bool,
+    auto_accept_qr: bool,
+    sort_by_type: bool,
+    trusted_device_folders: bool,
 }
 
 /// The app keeps `context` alive until `qsp_stop` returns and accepts calls from any thread.
@@ -129,6 +146,33 @@ pub unsafe extern "C" fn qsp_string_free(string: *mut c_char) {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn qsp_configure(
+    engine: *const QspEngine,
+    options: *const c_char,
+) -> *mut c_char {
+    let manager = &(*engine).manager;
+    message(
+        serde_json::from_str::<Options>(&text(options))
+            .map_err(|e| e.to_string())
+            .and_then(|o| {
+                manager.set_trust_policy(
+                    o.trusted_fingerprints,
+                    o.auto_accept_trusted,
+                    o.auto_accept_qr,
+                );
+                manager.set_receive_rules(ReceiveRules {
+                    sort_by_type: o.sort_by_type,
+                    trusted_device_folders: o.trusted_device_folders,
+                });
+                manager
+                    .set_visibility(o.visibility)
+                    .and_then(|()| manager.set_device_name(o.device_name))
+                    .map_err(|e| e.user_message())
+            }),
+    )
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn qsp_advertisement(engine: *const QspEngine) -> *mut c_char {
     (*engine)
         .manager
@@ -177,6 +221,33 @@ pub unsafe extern "C" fn qsp_send_files(
                     .manager
                     .send_files(text(transfer_id), &text(device_id), paths),
             )
+            .map_err(|e| e.user_message()),
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn qsp_send_text(
+    engine: *const QspEngine,
+    transfer_id: *const c_char,
+    device_id: *const c_char,
+    content: *const c_char,
+    is_link: bool,
+) -> *mut c_char {
+    let engine = &*engine;
+    let kind = if is_link {
+        TextKind::Url
+    } else {
+        TextKind::Plain
+    };
+    message(
+        engine
+            .runtime
+            .block_on(engine.manager.send_text(
+                text(transfer_id),
+                &text(device_id),
+                text(content),
+                kind,
+            ))
             .map_err(|e| e.user_message()),
     )
 }

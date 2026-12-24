@@ -11,6 +11,9 @@ final class Bonjour: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
     /// `true` when iOS refuses, almost always because Local Network access is off.
     var onBlocked: ((Bool) -> Void)?
 
+    /// iOS found our own announcement, which proves that Local Network access is on.
+    var onSeesItself: (() -> Void)?
+
     private var browser: NetServiceBrowser?
     private var found: [String: NetService] = [:]
     private var published: (service: NetService, ad: Advertisement)?
@@ -60,10 +63,23 @@ final class Bonjour: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
     // MARK: Browsing
 
     func netServiceBrowserWillSearch(_ browser: NetServiceBrowser) { onBlocked?(false) }
-    func netServiceBrowser(_ browser: NetServiceBrowser, didNotSearch error: [String: NSNumber]) { onBlocked?(true) }
+    func netServiceBrowser(_ browser: NetServiceBrowser, didNotSearch error: [String: NSNumber]) {
+        onBlocked?(true)
+        searchAgain(browser)
+    }
+    /// `stop` clears the delegate first, so this only runs when iOS ended the search by itself.
+    func netServiceBrowserDidStopSearch(_ browser: NetServiceBrowser) { searchAgain(browser) }
+
+    private func searchAgain(_ ended: NetServiceBrowser) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self, self.browser === ended else { return }
+            self.browser = nil
+            startBrowsing()
+        }
+    }
 
     func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
-        guard service.name != published?.ad.instanceName else { return }
+        guard service.name != published?.ad.instanceName else { onSeesItself?(); return }
         found[service.name].map(forget)
         found[service.name] = service
         service.delegate = self
@@ -90,10 +106,11 @@ final class Bonjour: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
 
     private func report(_ service: NetService, txt: Data?) {
         let addresses = (service.addresses ?? []).compactMap(Self.address)
-        guard !addresses.isEmpty else { return }
+        // The TXT record carries the device's name and can arrive after its address.
+        guard !addresses.isEmpty, let info = txt.flatMap({ Self.value(of: "n", in: $0) }) else { return }
         // IPv4 first: some phones announce IPv6 addresses they don't accept connections on.
         let ordered = addresses.filter { !$0.hasPrefix("[") } + addresses.filter { $0.hasPrefix("[") }
-        onFound?(service.name, txt.flatMap { Self.value(of: "n", in: $0) }, ordered)
+        onFound?(service.name, info, ordered)
     }
 
     // MARK: Formats

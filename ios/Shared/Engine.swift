@@ -26,6 +26,8 @@ struct EngineEvent: Decodable {
         let direction: Direction
         let bytesTransferred: UInt64
         let totalBytes: UInt64
+        let currentFile: String?
+        let totalFiles: Int
     }
 
     struct Completed: Decodable {
@@ -34,6 +36,9 @@ struct EngineEvent: Decodable {
         let deviceName: String
         let savedPaths: [String]
         let textContent: String?
+        let textIsSensitive: Bool
+        let qrVerified: Bool
+        let peerFingerprint: String
     }
 }
 
@@ -42,6 +47,7 @@ struct Device: Decodable, Identifiable, Equatable {
     let name: String
     let deviceType: String
     let qrPaired: Bool
+    let fingerprint: String?
 
     var symbol: String {
         switch deviceType {
@@ -63,8 +69,15 @@ struct IncomingRequest: Decodable, Identifiable {
     let files: [File]
     let text: Text?
     let totalBytes: UInt64
+    let peerFingerprint: String
+    let trusted: Bool
 
     var id: String { transferId }
+
+    /// Only "dev:" fingerprints stay the same between transfers.
+    var trustFingerprint: String? {
+        [peerFingerprint, device.fingerprint ?? ""].first { $0.hasPrefix("dev:") }
+    }
 }
 
 struct Advertisement: Decodable, Equatable {
@@ -88,10 +101,10 @@ final class Engine: @unchecked Sendable {
     private let sink: Unmanaged<Sink>
 
     /// `onEvent` is called on a background thread.
-    init(deviceName: String, folder: URL, isTablet: Bool, onEvent: @escaping (EngineEvent) -> Void) throws {
+    init(settings: Settings, folder: URL, isTablet: Bool, onEvent: @escaping (EngineEvent) -> Void) throws {
         sink = .passRetained(Sink(onEvent))
         var error: UnsafeMutablePointer<CChar>?
-        handle = qsp_start(deviceName, folder.path, isTablet, { json, context in
+        handle = qsp_start(settings.deviceName, folder.path, isTablet, { json, context in
             guard let context else { return }
             let data = Data(bytes: json, count: strlen(json))
             do {
@@ -105,6 +118,7 @@ final class Engine: @unchecked Sendable {
             sink.release()
             throw Failure(errorDescription: Self.take(error) ?? "Couldn’t start.")
         }
+        try configure(settings)
     }
 
     deinit { stop() }
@@ -115,6 +129,21 @@ final class Engine: @unchecked Sendable {
             handle = nil
             qsp_stop(running)
             sink.release()
+        }
+    }
+
+    func configure(_ settings: Settings) throws {
+        struct Options: Encodable {
+            let deviceName: String, visibility: Settings.Visibility, trustedFingerprints: [String]
+            let autoAcceptTrusted: Bool, autoAcceptQr: Bool, sortByType: Bool, trustedDeviceFolders: Bool
+        }
+        let options = try JSONEncoder().encode(Options(
+            deviceName: settings.deviceName, visibility: settings.visibility,
+            trustedFingerprints: settings.trustedDevices.map(\.fingerprint),
+            autoAcceptTrusted: settings.autoAcceptTrusted, autoAcceptQr: settings.autoAcceptQr,
+            sortByType: settings.sortByType, trustedDeviceFolders: settings.trustedDeviceFolders))
+        if let problem = call({ Self.take(qsp_configure($0, String(decoding: options, as: UTF8.self))) }) ?? nil {
+            throw Failure(errorDescription: problem)
         }
     }
 
@@ -131,13 +160,16 @@ final class Engine: @unchecked Sendable {
         call { qsp_device_lost($0, instance) }
     }
 
-    func send(_ files: [URL], to deviceID: String, transferID: String) async throws {
+    func send(_ payload: Payload, to deviceID: String, transferID: String) async throws {
         try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
             queue.async { [self] in
                 guard let handle else {
                     return done.resume(throwing: Failure(errorDescription: "The app was in the background."))
                 }
-                let problem = Self.take(qsp_send_files(handle, transferID, deviceID, Self.json(files.map(\.path))))
+                let problem = switch payload {
+                case .files(let files): Self.take(qsp_send_files(handle, transferID, deviceID, Self.json(files.map(\.path))))
+                case .text(let text, let isLink): Self.take(qsp_send_text(handle, transferID, deviceID, text, isLink))
+                }
                 if let problem { done.resume(throwing: Failure(errorDescription: problem)) } else { done.resume() }
             }
         }

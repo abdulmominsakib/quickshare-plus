@@ -1,6 +1,6 @@
 // The app's name and IDs live only here, so a rename is one edit.
 APP_DISPLAY_NAME = QuickShare Plus
-PRODUCT_BUNDLE_IDENTIFIER = com.quickshareplus.ios
+APP_BUNDLE_ID = com.quickshareplus.ios
 MARKETING_VERSION = 0.1.0
 CURRENT_PROJECT_VERSION = 1
 

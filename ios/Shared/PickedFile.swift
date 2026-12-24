@@ -12,9 +12,13 @@ struct PickedFile: Transferable {
 }
 
 enum Staging {
+    static let root = FileManager.default.temporaryDirectory.appending(path: "Outgoing")
+
+    static func clear() { try? FileManager.default.removeItem(at: root) }
+
     /// Each file gets its own folder, so two files with the same name can be sent together.
     static func copy(_ source: URL) throws -> URL {
-        let folder = TransferModel.staging.appending(path: UUID().uuidString)
+        let folder = root.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let copy = folder.appending(path: source.lastPathComponent)
         try FileManager.default.copyItem(at: source, to: copy)

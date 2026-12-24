@@ -6,8 +6,6 @@ import VisionKit
 struct ReceiveView: View {
     @Environment(TransferModel.self) private var model
     @State private var isScanning = false
-    @State private var isRenaming = false
-    @State private var newName = ""
     @State private var preview: URL?
 
     var body: some View {
@@ -16,15 +14,17 @@ struct ReceiveView: View {
                 Section {
                     if model.isBlocked {
                         LocalNetworkHint()
-                    } else {
+                    } else if model.settings.visibility == .paused {
                         LabeledContent {
-                            Button("Rename") { newName = model.deviceName; isRenaming = true }.buttonStyle(.borderless)
+                            Button("Turn On") { model.settings.visibility = .everyone }.buttonStyle(.borderless)
                         } label: {
-                            Label {
-                                Text(model.isRunning ? "Ready as “\(model.deviceName)”" : "Starting…")
-                            } icon: {
-                                Image(systemName: "dot.radiowaves.left.and.right").foregroundStyle(.green)
-                            }
+                            Label("Receiving is off", systemImage: "moon.fill")
+                        }
+                    } else {
+                        Label {
+                            Text(model.isRunning ? "Ready as “\(model.settings.deviceName)”" : "Starting…")
+                        } icon: {
+                            Image(systemName: "dot.radiowaves.left.and.right").foregroundStyle(.green)
                         }
                     }
                     if model.isWaitingForScannedPhone {
@@ -50,9 +50,15 @@ struct ReceiveView: View {
                     ForEach(model.received, id: \.self) { file in
                         HStack {
                             Button { preview = file } label: {
-                                Text(file.lastPathComponent).lineLimit(1).truncationMode(.middle).foregroundStyle(.primary)
+                                Text(file.lastPathComponent).lineLimit(1).truncationMode(.middle).foregroundStyle(Color.primary)
                             }
                             Spacer()
+                            if model.isInPhotos(file) {
+                                Image(systemName: "photo.badge.checkmark").foregroundStyle(.secondary).accessibilityLabel("In Photos")
+                            } else if PhotoSaver.isMedia(file) {
+                                Button("Save to Photos", systemImage: "photo.badge.plus") { model.saveToPhotos(file) }
+                                    .labelStyle(.iconOnly).buttonStyle(.borderless)
+                            }
                             ShareLink(item: file).labelStyle(.iconOnly).buttonStyle(.borderless)
                         }
                         .swipeActions { Button("Delete", role: .destructive) { model.delete(file) } }
@@ -65,11 +71,6 @@ struct ReceiveView: View {
         }
         .quickLookPreview($preview)
         .sheet(isPresented: $isScanning) { ScannerSheet() }
-        .alert("Name other devices see", isPresented: $isRenaming) {
-            TextField("Name", text: $newName)
-            Button("Save") { model.rename(to: newName) }
-            Button("Cancel", role: .cancel) {}
-        }
     }
 }
 

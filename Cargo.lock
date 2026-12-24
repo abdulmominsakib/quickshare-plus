@@ -3851,6 +3851,7 @@ name = "qsp-ios"
 version = "1.7.0"
 dependencies = [
  "qsp-core",
+ "serde",
  "serde_json",
  "tokio",
  "uuid",

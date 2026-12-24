@@ -22,6 +22,11 @@ QspEngine *_Nullable qsp_start(const char *_Nonnull device_name,
 void qsp_stop(QspEngine *_Nonnull engine);
 void qsp_string_free(char *_Nullable string);
 
+/// Applies the user's settings. `options` is JSON: {"deviceName", "visibility": "everyone" |
+/// "trusted_only" | "paused", "trustedFingerprints": [], "autoAcceptTrusted", "autoAcceptQr",
+/// "sortByType", "trustedDeviceFolders"}. Returns NULL on success, or a message to show.
+char *_Nullable qsp_configure(const QspEngine *_Nonnull engine, const char *_Nonnull options);
+
 /// {"instanceName","txtN","port"} to publish over Bonjour, or NULL while hidden.
 char *_Nullable qsp_advertisement(const QspEngine *_Nonnull engine);
 /// `addresses` is a JSON array such as ["192.168.1.5:4242"].
@@ -33,6 +38,8 @@ void qsp_device_lost(const QspEngine *_Nonnull engine, const char *_Nonnull inst
 /// `paths` is a JSON array. Reads the file list first, so call it off the main thread.
 char *_Nullable qsp_send_files(const QspEngine *_Nonnull engine, const char *_Nonnull transfer_id,
                                const char *_Nonnull device_id, const char *_Nonnull paths);
+char *_Nullable qsp_send_text(const QspEngine *_Nonnull engine, const char *_Nonnull transfer_id,
+                              const char *_Nonnull device_id, const char *_Nonnull content, bool is_link);
 char *_Nullable qsp_use_scanned_qr(const QspEngine *_Nonnull engine, const char *_Nonnull url);
 
 void qsp_respond(const QspEngine *_Nonnull engine, const char *_Nonnull transfer_id, bool accept);

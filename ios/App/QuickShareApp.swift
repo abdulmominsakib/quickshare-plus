@@ -25,12 +25,25 @@ struct RootView: View {
         TabView {
             SendView().tabItem { Label("Send", systemImage: "arrow.up.circle.fill") }
             ReceiveView().tabItem { Label("Receive", systemImage: "arrow.down.circle.fill") }
+            SettingsView().tabItem { Label("Settings", systemImage: "gearshape.fill") }
         }
+        .preferredColorScheme(model.settings.appearance.colorScheme)
+        .fullScreenCover(isPresented: Binding(get: { !model.settings.didOnboard }, set: { _ in })) { OnboardingView() }
         .sheet(item: Binding(get: { model.requests.first }, set: { _ in })) { IncomingSheet(request: $0) }
         .alert("Something went wrong", isPresented: Binding(get: { model.problem != nil }, set: { if !$0 { model.problem = nil } })) {
             Button("OK") {}
         } message: {
             Text(model.problem ?? "")
+        }
+    }
+}
+
+extension Settings.Appearance {
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
         }
     }
 }
@@ -56,6 +69,14 @@ struct IncomingSheet: View {
                 Button("Accept") { model.respond(to: request, accept: true) }.buttonStyle(.borderedProminent)
             }
             .controlSize(.large)
+            if request.trustFingerprint != nil, !request.trusted {
+                VStack(spacing: 2) {
+                    Button("Accept & Always Trust") { model.respond(to: request, accept: true, trust: true) }
+                    Text("Trusted devices can send without asking. Best on private Wi-Fi.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                .multilineTextAlignment(.center)
+            }
         }
         .padding(24)
         .presentationDetents([.medium, .large])
@@ -94,7 +115,7 @@ struct TransferRow: View {
             HStack {
                 VStack(alignment: .leading) {
                     Text(transfer.title).lineLimit(1).truncationMode(.middle)
-                    Text(status).font(.footnote).foregroundStyle(isFailed ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
+                    Text(transfer.status).font(.footnote).foregroundStyle(transfer.isFailed ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
                 }
                 Spacer()
                 if transfer.isSending, transfer.state.isActive {
@@ -102,25 +123,16 @@ struct TransferRow: View {
                         .labelStyle(.iconOnly).foregroundStyle(.secondary).buttonStyle(.borderless)
                 } else if transfer.state == .done {
                     if let text = transfer.text {
-                        Button("Copy") { UIPasteboard.general.string = text }.buttonStyle(.borderless)
+                        Button("Copy") {
+                            UIPasteboard.general.string = text
+                            Feedback.copied.play(model.settings)
+                        }.buttonStyle(.borderless)
                     } else {
                         Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).accessibilityHidden(true)
                     }
                 }
             }
             if case .moving(let fraction) = transfer.state { ProgressView(value: min(fraction, 1)) }
-        }
-    }
-
-    private var isFailed: Bool { if case .failed = transfer.state { true } else { false } }
-
-    private var status: String {
-        switch transfer.state {
-        case .connecting: "Connecting to \(transfer.device)…"
-        case .waiting: "Accept on \(transfer.device)" + (transfer.pin.map { " · PIN \($0)" } ?? "")
-        case .moving(let f): "\(transfer.device) · \(f.formatted(.percent.precision(.fractionLength(0))))"
-        case .done: transfer.isSending ? "Sent to \(transfer.device)" : "From \(transfer.device)"
-        case .failed(let why): why
         }
     }
 }
